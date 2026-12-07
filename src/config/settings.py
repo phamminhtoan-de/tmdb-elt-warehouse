@@ -10,7 +10,6 @@ LOG_DIR = BASE_DIR / "logs"
 DATA_DIR = BASE_DIR / "data"
 CONFIG_DIR = BASE_DIR / "src" / "config"
 INGESTION_CONFIG_PATH = CONFIG_DIR / "ingestion.yaml"
-LOADER_CONFIG_PATH = INGESTION_CONFIG_PATH
 SQL_INIT_PATH = BASE_DIR / "src" / "sql" / "init_metadata_and_targets.sql"
 
 load_dotenv(ENV_PATH)
@@ -23,22 +22,6 @@ DB_PORT = os.getenv("DB_PORT", "5432")
 DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
-
-APPEND_PARAMS = {
-    "movie": "credits,translations,reviews,watch/providers",
-    "tv": "credits",
-    "person": "combined_credits,images",
-}
-
-ENDPOINTS = {
-    "movie_genres": "/genre/movie/list",
-    "discover_movie": "/discover/movie",
-    "discover_tv": "/discover/tv",
-    "movie_detail": "/movie/{movie_id}",
-    "tv_detail": "/tv/{tv_id}",
-    "tv_season": "/tv/{tv_id}/season/{season_number}",
-    "person_detail": "/person/{person_id}",
-}
 
 VALID_EXTRACT_MODES = {"incremental", "full"}
 
