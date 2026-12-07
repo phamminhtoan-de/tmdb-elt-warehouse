@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import uuid
 
@@ -10,43 +11,35 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-try:
-    from src.logger import get_extract_logger
-except ModuleNotFoundError:
-    from logger import get_extract_logger
+ROOT_DIR = Path(__file__).resolve().parents[2]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    from src.settings import (
-        APPEND_PARAMS,
-        DATA_DIR,
-        DEFAULT_DISCOVER_PAGES,
-        ENDPOINTS,
-        REQUEST_DELAY,
-        REQUEST_TIMEOUT,
-        RETRY_BACKOFF_FACTOR,
-        RETRY_STATUS_FORCELIST,
-        RETRY_TOTAL,
-        TMDB_BASE_URL,
-        TOP_CAST_LIMIT,
-    )
-except ModuleNotFoundError:
-    from settings import (
-        APPEND_PARAMS,
-        DATA_DIR,
-        DEFAULT_DISCOVER_PAGES,
-        ENDPOINTS,
-        REQUEST_DELAY,
-        REQUEST_TIMEOUT,
-        RETRY_BACKOFF_FACTOR,
-        RETRY_STATUS_FORCELIST,
-        RETRY_TOTAL,
-        TMDB_BASE_URL,
-        TOP_CAST_LIMIT,
-    )
+from src.utils.logger import get_extract_logger
+from src.config.settings import (
+    APPEND_PARAMS,
+    DATA_DIR,
+    ENDPOINTS,
+    TMDB_BASE_URL,
+    load_ingestion_config,
+)
 
 logger = get_extract_logger()
 
 PARQUET_COLUMNS = ["extract_id", "extracted_at", "payload"]
+
+_INGESTION_CFG = load_ingestion_config()
+_API_CFG = _INGESTION_CFG["extract"]["api"]
+_RETRY_CFG = _API_CFG["retry"]
+
+REQUEST_TIMEOUT = _API_CFG["timeout_seconds"]
+REQUEST_DELAY = 1.0 / _API_CFG["requests_per_second"]
+RETRY_TOTAL = _RETRY_CFG["max_retries"]
+RETRY_BACKOFF_FACTOR = _RETRY_CFG["base_delay_seconds"]
+RETRY_STATUS_FORCELIST = _RETRY_CFG["retry_statuses"]
+DEFAULT_DISCOVER_PAGES = 1
+TOP_CAST_LIMIT = 5
+
 
 
 def generate_run_id():
