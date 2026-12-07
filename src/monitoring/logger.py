@@ -1,0 +1,81 @@
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import sys
+import time
+
+from src.config.settings import LOG_DIR
+
+DEFAULT_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_BACKUP_COUNT = 5
+LOG_FORMAT = "%(asctime)s UTC | %(levelname)-8s | %(name)s | %(message)s"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def setup_logging(
+    logger_name,
+    log_filename,
+    file_level=logging.DEBUG,
+    console_level=logging.INFO,
+    max_bytes=DEFAULT_MAX_BYTES,
+    backup_count=DEFAULT_BACKUP_COUNT,
+    log_dir=LOG_DIR,
+):
+    logger = logging.getLogger(logger_name)
+    logger.setLevel(min(file_level, console_level))
+    logger.propagate = False
+
+    if logger.handlers:
+        return logger
+
+    target_dir = Path(log_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_path = target_dir / log_filename
+
+    formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
+    formatter.converter = time.gmtime
+
+    file_handler = RotatingFileHandler(
+        filename=log_path,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(file_level)
+    file_handler.setFormatter(formatter)
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(console_level)
+    console_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+
+    return logger
+
+
+def get_extract_logger(file_level=logging.DEBUG, console_level=logging.INFO):
+    return setup_logging(
+        logger_name="pipeline.extract",
+        log_filename="extract.log",
+        file_level=file_level,
+        console_level=console_level,
+    )
+
+
+def get_load_logger(file_level=logging.DEBUG, console_level=logging.INFO):
+    return setup_logging(
+        logger_name="pipeline.load",
+        log_filename="load.log",
+        file_level=file_level,
+        console_level=console_level,
+    )
+
+
+def get_pipeline_logger(file_level=logging.DEBUG, console_level=logging.INFO):
+    return setup_logging(
+        logger_name="pipeline.main",
+        log_filename="pipeline.log",
+        file_level=file_level,
+        console_level=console_level,
+    )
