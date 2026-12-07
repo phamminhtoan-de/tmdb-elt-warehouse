@@ -1,0 +1,95 @@
+pipeline:
+  name: tmdb_elt_pipeline
+  run_order:
+    - movie_genres
+    - movies
+    - tv
+    - tv_seasons
+    - people
+
+extract:
+  default_mode: incremental
+  storage:
+    base_dir: data
+    compression: snappy
+  api:
+    timeout_seconds: 15
+    max_concurrency: 5
+    requests_per_second: 15
+    retry:
+      max_retries: 5
+      base_delay_seconds: 1.0
+      max_delay_seconds: 30.0
+      jitter: true
+      retry_statuses: [429, 500, 502, 503, 504]
+      no_retry_statuses: [401, 403]
+      soft_delete_status: 404
+  incremental:
+    max_chunk_days: 14
+    lookback_days: 1
+    initial_backfill_days: 1
+    include_adult: false
+    max_pages: null
+    max_ids_per_run: null
+  checkpoint:
+    page_flush_interval: 5
+    detail_batch_size: 100
+  validation:
+    require_non_empty_id: true
+    allow_zero_records: true
+  entities:
+    movie_genres:
+      strategy: full_refresh
+      endpoint: /genre/movie/list
+      response_key: genres
+    movies:
+      strategy: incremental_changes
+      changes_endpoint: /movie/changes
+      detail_endpoint: /movie/{id}
+      append_to_response: credits,translations,reviews,watch/providers
+    tv:
+      strategy: incremental_changes
+      changes_endpoint: /tv/changes
+      detail_endpoint: /tv/{id}
+      append_to_response: credits
+    tv_seasons:
+      strategy: cascading
+      parent_entity: tv
+      detail_endpoint: /tv/{series_id}/season/{season_number}
+      fetch_season_details: false
+      skip_season_zero: true
+    people:
+      strategy: incremental_changes
+      changes_endpoint: /person/changes
+      detail_endpoint: /person/{id}
+      append_to_response: combined_credits,images
+
+load:
+  target_schema: bronze
+  metadata_schema: metadata
+  staging:
+    temp_prefix: tmp_stg_
+  upsert:
+    batch_size: 500
+    soft_delete_on_404: true
+    preserve_payload_on_soft_delete: true
+  retry:
+    max_retries: 3
+    base_delay_seconds: 1.0
+    max_delay_seconds: 15.0
+    jitter: true
+  validation:
+    check_duplicate_pk: true
+    check_required_not_null: true
+    verify_post_load_counts: true
+  entities:
+    movie_genres:
+      table: movie_genres
+    movies:
+      table: movies
+    tv:
+      table: tv
+    tv_seasons:
+      table: tv_seasons
+    people:
+      table: people
