@@ -5,9 +5,9 @@ import sys
 import time
 
 try:
-    from src.settings import LOG_DIR
+    from src.config.settings import LOG_DIR
 except ModuleNotFoundError:
-    from settings import LOG_DIR
+    from config.settings import LOG_DIR
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
