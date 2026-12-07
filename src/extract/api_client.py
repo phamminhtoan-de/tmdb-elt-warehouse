@@ -5,7 +5,7 @@ import time
 import requests
 
 from src.monitoring.logger import get_extract_logger
-from src.validation.extract_validation import (
+from src.validation.validators import (
     ExtractValidationError,
     validate_json_object,
 )
