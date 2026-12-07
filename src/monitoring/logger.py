@@ -1,5 +1,6 @@
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import sys
 import time
@@ -28,27 +29,27 @@ def setup_logging(
     if logger.handlers:
         return logger
 
-    target_dir = Path(log_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    log_path = target_dir / log_filename
-
     formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
     formatter.converter = time.gmtime
 
-    file_handler = RotatingFileHandler(
-        filename=log_path,
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
-    file_handler.setLevel(file_level)
-    file_handler.setFormatter(formatter)
+    if not os.getenv("AIRFLOW_CTX_DAG_ID"):
+        target_dir = Path(log_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        log_path = target_dir / log_filename
+
+        file_handler = RotatingFileHandler(
+            filename=log_path,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(file_level)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
 
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(console_level)
     console_handler.setFormatter(formatter)
-
-    logger.addHandler(file_handler)
     logger.addHandler(console_handler)
 
     return logger
