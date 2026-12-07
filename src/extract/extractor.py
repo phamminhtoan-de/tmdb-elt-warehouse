@@ -1,12 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 
 import pyarrow.parquet as pq
 
 from src.config.settings import BASE_DIR
-from src.extract.incremental import compute_date_window, split_date_chunks, utc_today
-from src.extract.pagination import fetch_changed_ids
 from src.monitoring.logger import get_extract_logger
 from src.storage.parquet_writer import (
     make_record,
@@ -15,10 +15,213 @@ from src.storage.parquet_writer import (
     write_batch_part,
     write_parquet_file,
 )
-from src.validation.extract_validation import (
+from src.validation.validators import (
+    validate_changes_page,
     validate_detail_record,
     validate_genres_response,
 )
+
+
+def utc_today():
+    return datetime.now(timezone.utc).date()
+
+
+def parse_utc_date(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).date()
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    raise ValueError(f"Ngày UTC không hợp lệ: {value!r}")
+
+
+def compute_date_window(
+    mode,
+    last_synced_date,
+    incremental_cfg,
+    start_date_override=None,
+    end_date_override=None,
+    today_utc=None,
+):
+    end_date = parse_utc_date(end_date_override) or parse_utc_date(today_utc) or utc_today()
+    explicit_start = parse_utc_date(start_date_override)
+
+    if explicit_start is not None:
+        if explicit_start > end_date:
+            raise ValueError(
+                f"start_date ({explicit_start}) không được lớn hơn end_date ({end_date})"
+            )
+        return explicit_start, end_date
+
+    if mode == "full" or last_synced_date is None:
+        backfill_days = int(incremental_cfg.get("initial_backfill_days", 1))
+        start_date = end_date - timedelta(days=backfill_days - 1)
+    else:
+        lookback_days = int(incremental_cfg.get("lookback_days", 1))
+        synced = parse_utc_date(last_synced_date)
+        start_date = synced - timedelta(days=lookback_days)
+        if start_date > end_date:
+            start_date = end_date
+
+    return start_date, end_date
+
+
+def split_date_chunks(start_date, end_date, max_chunk_days=14):
+    start = parse_utc_date(start_date)
+    end = parse_utc_date(end_date)
+    if start is None or end is None or start > end:
+        raise ValueError(f"Khoảng ngày không hợp lệ: {start}..{end}")
+    if (
+        isinstance(max_chunk_days, bool)
+        or not isinstance(max_chunk_days, int)
+        or max_chunk_days < 1
+        or max_chunk_days > 14
+    ):
+        raise ValueError(f"max_chunk_days phải trong khoảng 1..14, nhận {max_chunk_days!r}")
+
+    chunks = []
+    cur = start
+    while cur <= end:
+        chunk_end = min(end, cur + timedelta(days=max_chunk_days - 1))
+        chunks.append((cur, chunk_end))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def _save_changed_ids_file(filepath, ids_set):
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(sorted(ids_set)), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def _load_changed_ids_file(filepath):
+    path = Path(filepath)
+    if not path.is_file():
+        return set()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {int(x) for x in data}
+
+
+def fetch_changed_ids(
+    api_client,
+    entity,
+    changes_endpoint,
+    date_chunks,
+    incremental_cfg,
+    checkpoint_cfg,
+    state_store,
+    run_id,
+    work_dir,
+    resume_cp=None,
+    logger=None,
+):
+    log = logger or get_extract_logger()
+    changed_ids_path = Path(work_dir) / "changed_ids.json"
+
+    if (
+        resume_cp is not None
+        and resume_cp.get("status") == "COMPLETED"
+        and changed_ids_path.is_file()
+    ):
+        cached = sorted(_load_changed_ids_file(changed_ids_path))
+        log.info(
+            "Resume change_list đã hoàn tất cho %s: tải lại %d IDs từ %s",
+            entity,
+            len(cached),
+            changed_ids_path,
+        )
+        return cached
+
+    seen_ids = _load_changed_ids_file(changed_ids_path) if resume_cp is not None else set()
+    start_chunk = int(resume_cp.get("chunk_index", 0)) if resume_cp is not None else 0
+    resume_page = int(resume_cp.get("last_successful_page", 0)) + 1 if resume_cp is not None else 1
+
+    include_adult = bool(incremental_cfg.get("include_adult", False))
+    max_pages = incremental_cfg.get("max_pages")
+    max_ids_per_run = incremental_cfg.get("max_ids_per_run")
+    flush_interval = int(checkpoint_cfg.get("page_flush_interval", 5))
+
+    for chunk_idx in range(start_chunk, len(date_chunks)):
+        chunk_start, chunk_end = date_chunks[chunk_idx]
+        page = resume_page if chunk_idx == start_chunk else 1
+
+        while True:
+            if max_pages is not None and page > max_pages:
+                break
+
+            params = {
+                "start_date": chunk_start.strftime("%Y-%m-%d"),
+                "end_date": chunk_end.strftime("%Y-%m-%d"),
+                "page": page,
+            }
+            resp = api_client.get_json(changes_endpoint, params=params, allow_404_soft_delete=False)
+            data = validate_changes_page(resp["data"], changes_endpoint)
+
+            for item in data.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                if not include_adult and item.get("adult") is True:
+                    continue
+                item_id = item.get("id")
+                if isinstance(item_id, bool) or not isinstance(item_id, int):
+                    continue
+                seen_ids.add(item_id)
+
+            total_pages = int(data.get("total_pages") or 1)
+            reached_end = page >= total_pages or (max_pages is not None and page >= max_pages)
+
+            if page % flush_interval == 0 or reached_end:
+                _save_changed_ids_file(changed_ids_path, seen_ids)
+                if state_store is not None:
+                    next_chunk = chunk_idx + 1 if reached_end else chunk_idx
+                    saved_page = 0 if reached_end else page
+                    state_store.save_checkpoint(
+                        run_id=run_id,
+                        entity=entity,
+                        phase="change_list",
+                        status="IN_PROGRESS",
+                        chunk_index=next_chunk,
+                        last_successful_page=saved_page,
+                        parquet_path=str(changed_ids_path),
+                    )
+
+            if reached_end:
+                break
+            page += 1
+
+    sorted_ids = sorted(seen_ids)
+    if max_ids_per_run is not None:
+        sorted_ids = sorted_ids[: int(max_ids_per_run)]
+
+    _save_changed_ids_file(changed_ids_path, set(sorted_ids))
+    if state_store is not None:
+        state_store.save_checkpoint(
+            run_id=run_id,
+            entity=entity,
+            phase="change_list",
+            status="COMPLETED",
+            chunk_index=len(date_chunks),
+            last_successful_page=0,
+            parquet_path=str(changed_ids_path),
+        )
+
+    log.info(
+        "Hoàn tất change_list cho %s | chunks=%d | unique_ids=%d",
+        entity,
+        len(date_chunks),
+        len(sorted_ids),
+    )
+    return sorted_ids
 
 
 def _resolve_storage_dir(extract_cfg):
@@ -29,6 +232,10 @@ def _resolve_storage_dir(extract_cfg):
     return base
 
 
+def _safe_dir_name(run_id):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_id)).strip("_") or "run"
+
+
 def _run_batched_fetch(
     items,
     fetch_fn,
@@ -37,7 +244,7 @@ def _run_batched_fetch(
     work_dir,
     output_path,
     compression,
-    checkpoint_mgr,
+    state_store,
     run_id,
     entity,
     checkpoint_id_fn,
@@ -68,8 +275,8 @@ def _run_batched_fetch(
         write_batch_part(batch_records, work_dir, part_index, compression=compression)
         part_index += 1
 
-        if checkpoint_mgr is not None:
-            checkpoint_mgr.save_checkpoint(
+        if state_store is not None:
+            state_store.save_checkpoint(
                 run_id=run_id,
                 entity=entity,
                 phase="detail_fetch",
@@ -115,7 +322,7 @@ def _extract_full_refresh(
     output_path,
     compression,
     api_client,
-    checkpoint_mgr,
+    state_store,
     window_end_date,
     logger,
 ):
@@ -126,8 +333,8 @@ def _extract_full_refresh(
     records = [make_record(item["id"], item, run_id, is_deleted=False) for item in items]
 
     count = write_parquet_file(records, output_path, compression=compression)
-    if checkpoint_mgr is not None:
-        checkpoint_mgr.save_checkpoint(
+    if state_store is not None:
+        state_store.save_checkpoint(
             run_id=run_id,
             entity=entity,
             phase="detail_fetch",
@@ -155,7 +362,7 @@ def _extract_incremental_changes(
     work_dir,
     compression,
     api_client,
-    checkpoint_mgr,
+    state_store,
     watermark_date,
     mode,
     start_date_override,
@@ -197,7 +404,7 @@ def _extract_incremental_changes(
         date_chunks=date_chunks,
         incremental_cfg=incremental_cfg,
         checkpoint_cfg=checkpoint_cfg,
-        checkpoint_mgr=checkpoint_mgr,
+        state_store=state_store,
         run_id=run_id,
         work_dir=work_dir,
         resume_cp=change_list_cp,
@@ -230,7 +437,7 @@ def _extract_incremental_changes(
         work_dir=work_dir,
         output_path=output_path,
         compression=compression,
-        checkpoint_mgr=checkpoint_mgr,
+        state_store=state_store,
         run_id=run_id,
         entity=entity,
         checkpoint_id_fn=lambda item_id: item_id,
@@ -238,8 +445,8 @@ def _extract_incremental_changes(
         logger=logger,
     )
 
-    if checkpoint_mgr is not None:
-        checkpoint_mgr.save_checkpoint(
+    if state_store is not None:
+        state_store.save_checkpoint(
             run_id=run_id,
             entity=entity,
             phase="detail_fetch",
@@ -296,7 +503,7 @@ def _extract_cascading_seasons(
     work_dir,
     compression,
     api_client,
-    checkpoint_mgr,
+    state_store,
     parent_parquet_path,
     window_end_date,
     resume_cps,
@@ -332,8 +539,8 @@ def _extract_cascading_seasons(
                 records.append(make_record(season_id, enriched, run_id, is_deleted=False))
 
         count = write_parquet_file(records, output_path, compression=compression)
-        if checkpoint_mgr is not None:
-            checkpoint_mgr.save_checkpoint(
+        if state_store is not None:
+            state_store.save_checkpoint(
                 run_id=run_id,
                 entity=entity,
                 phase="detail_fetch",
@@ -399,7 +606,7 @@ def _extract_cascading_seasons(
         work_dir=work_dir,
         output_path=output_path,
         compression=compression,
-        checkpoint_mgr=checkpoint_mgr,
+        state_store=state_store,
         run_id=run_id,
         entity=entity,
         checkpoint_id_fn=lambda entry: entry[0],
@@ -407,8 +614,8 @@ def _extract_cascading_seasons(
         logger=logger,
     )
 
-    if checkpoint_mgr is not None:
-        checkpoint_mgr.save_checkpoint(
+    if state_store is not None:
+        state_store.save_checkpoint(
             run_id=run_id,
             entity=entity,
             phase="detail_fetch",
@@ -439,7 +646,7 @@ def extract_entity(
     run_date_utc,
     config,
     api_client,
-    checkpoint_mgr,
+    state_store,
     watermark_date,
     mode,
     start_date_override=None,
@@ -458,12 +665,12 @@ def extract_entity(
     compression = storage_cfg.get("compression", "snappy")
 
     base_dir = _resolve_storage_dir(extract_cfg)
-    run_dir = base_dir / run_date_utc / run_id
+    run_dir = base_dir / run_date_utc / _safe_dir_name(run_id)
     output_path = run_dir / f"{entity}.parquet"
     work_dir = run_dir / entity
 
     strategy = entity_cfg["strategy"]
-    default_end = end_date_override or utc_today()
+    default_end = parse_utc_date(end_date_override) or utc_today()
 
     if strategy == "full_refresh":
         return _extract_full_refresh(
@@ -473,7 +680,7 @@ def extract_entity(
             output_path=output_path,
             compression=compression,
             api_client=api_client,
-            checkpoint_mgr=checkpoint_mgr,
+            state_store=state_store,
             window_end_date=default_end,
             logger=log,
         )
@@ -489,7 +696,7 @@ def extract_entity(
             work_dir=work_dir,
             compression=compression,
             api_client=api_client,
-            checkpoint_mgr=checkpoint_mgr,
+            state_store=state_store,
             watermark_date=watermark_date,
             mode=mode,
             start_date_override=start_date_override,
@@ -509,7 +716,7 @@ def extract_entity(
             work_dir=work_dir,
             compression=compression,
             api_client=api_client,
-            checkpoint_mgr=checkpoint_mgr,
+            state_store=state_store,
             parent_parquet_path=parent_parquet_path,
             window_end_date=default_end,
             resume_cps=resume_cps,
