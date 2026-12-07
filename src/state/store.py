@@ -1,15 +1,48 @@
-from pathlib import Path
-
 from psycopg2 import sql
 
-VALID_PHASES = {"change_list", "detail_fetch", "load"}
+VALID_PHASES = {"change_list", "detail_fetch"}
 VALID_CHECKPOINT_STATUSES = {"IN_PROGRESS", "COMPLETED", "FAILED"}
 
 
-class CheckpointManager:
+class StateStore:
     def __init__(self, conn, metadata_schema="metadata"):
         self.conn = conn
         self.metadata_schema = metadata_schema
+
+    def get_watermark(self, entity):
+        query = sql.SQL(
+            """
+            SELECT last_synced_date
+            FROM {schema}.pipeline_watermarks
+            WHERE entity = %s
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+
+        with self.conn.cursor() as cur:
+            cur.execute(query, (entity,))
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def update_watermark(self, entity, last_synced_date, run_id):
+        query = sql.SQL(
+            """
+            INSERT INTO {schema}.pipeline_watermarks (
+                entity,
+                last_synced_date,
+                updated_at,
+                last_run_id
+            )
+            VALUES (%s, %s, NOW(), %s)
+            ON CONFLICT (entity) DO UPDATE SET
+                last_synced_date = EXCLUDED.last_synced_date,
+                updated_at = NOW(),
+                last_run_id = EXCLUDED.last_run_id
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+
+        with self.conn.cursor() as cur:
+            cur.execute(query, (entity, last_synced_date, run_id))
+        self.conn.commit()
 
     def save_checkpoint(
         self,
@@ -122,26 +155,3 @@ class CheckpointManager:
                 "updated_at": row[8],
             }
         return result
-
-    def resolve_resume_action(self, run_id, entity, run_status):
-        checkpoints = self.get_entity_checkpoints(run_id, entity)
-        detail_cp = checkpoints.get("detail_fetch")
-        parquet_path = detail_cp.get("parquet_path") if detail_cp else None
-
-        if run_status == "SUCCESS":
-            return {"action": "skip", "parquet_path": parquet_path}
-
-        if (
-            run_status in {"LOAD_FAILED", "VALIDATION_FAILED", "EXTRACTED", "VALIDATED", "LOADED"}
-            and detail_cp is not None
-            and detail_cp.get("status") == "COMPLETED"
-            and parquet_path
-            and Path(parquet_path).is_file()
-        ):
-            return {"action": "load_only", "parquet_path": parquet_path}
-
-        return {
-            "action": "extract_resume",
-            "change_list": checkpoints.get("change_list"),
-            "detail_fetch": detail_cp,
-        }

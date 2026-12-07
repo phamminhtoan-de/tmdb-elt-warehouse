@@ -1,18 +1,6 @@
 CREATE SCHEMA IF NOT EXISTS metadata;
 CREATE SCHEMA IF NOT EXISTS bronze;
 
-CREATE TABLE IF NOT EXISTS metadata.pipeline_runs (
-    run_id TEXT NOT NULL,
-    entity TEXT NOT NULL,
-    status TEXT NOT NULL,
-    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    finished_at TIMESTAMPTZ,
-    records_extracted BIGINT NOT NULL DEFAULT 0,
-    records_loaded BIGINT NOT NULL DEFAULT 0,
-    error_message TEXT,
-    PRIMARY KEY (run_id, entity)
-);
-
 CREATE TABLE IF NOT EXISTS metadata.pipeline_watermarks (
     entity TEXT PRIMARY KEY,
     last_synced_date DATE NOT NULL,
