@@ -26,8 +26,9 @@ def make_record(record_id, payload_dict, batch_id, is_deleted=False, extracted_a
         if payload_dict is not None
         else None
     )
+    parsed_id = int(record_id) if record_id is not None and not isinstance(record_id, bool) else None
     return {
-        "id": int(record_id),
+        "id": parsed_id,
         "payload": payload_str,
         "is_deleted": bool(is_deleted),
         "batch_id": str(batch_id),
@@ -35,24 +36,16 @@ def make_record(record_id, payload_dict, batch_id, is_deleted=False, extracted_a
     }
 
 
-def _deduplicate_records(records):
-    by_id = {}
-    for rec in records:
-        rec_id = int(rec["id"])
-        existing = by_id.get(rec_id)
-        if existing is None or rec["extracted_at"] >= existing["extracted_at"]:
-            by_id[rec_id] = rec
-    return [by_id[rec_id] for rec_id in sorted(by_id)]
-
-
 def _records_to_table(records):
-    deduped = _deduplicate_records(records)
     columns = {
-        "id": [int(r["id"]) for r in deduped],
-        "payload": [r["payload"] for r in deduped],
-        "is_deleted": [bool(r["is_deleted"]) for r in deduped],
-        "batch_id": [str(r["batch_id"]) for r in deduped],
-        "extracted_at": [str(r["extracted_at"]) for r in deduped],
+        "id": [
+            int(r["id"]) if r["id"] is not None and not isinstance(r["id"], bool) else None
+            for r in records
+        ],
+        "payload": [r["payload"] for r in records],
+        "is_deleted": [bool(r["is_deleted"]) for r in records],
+        "batch_id": [str(r["batch_id"]) for r in records],
+        "extracted_at": [str(r["extracted_at"]) for r in records],
     }
     return pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA)
 
@@ -94,9 +87,8 @@ def merge_batch_parts(work_dir, final_filepath, compression="snappy", cleanup_pa
         for row in table.to_pylist():
             merged_records.append(row)
 
-    deduped = _deduplicate_records(merged_records)
-    row_count = write_parquet_file(deduped, final_filepath, compression=compression)
-    soft_deleted_count = sum(1 for r in deduped if r["is_deleted"])
+    row_count = write_parquet_file(merged_records, final_filepath, compression=compression)
+    soft_deleted_count = sum(1 for r in merged_records if r["is_deleted"])
 
     if cleanup_parts and directory.is_dir():
         for part_path in part_files:

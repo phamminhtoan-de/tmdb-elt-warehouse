@@ -7,15 +7,15 @@ import re
 import pyarrow.parquet as pq
 
 from src.config.settings import BASE_DIR
-from src.monitoring.logger import get_extract_logger
-from src.storage.parquet_writer import (
+from src.logger import get_extract_logger
+from src.parquet_writer import (
     make_record,
     merge_batch_parts,
     next_part_index,
     write_batch_part,
     write_parquet_file,
 )
-from src.validation.validators import (
+from src.validators import (
     validate_changes_page,
     validate_detail_record,
     validate_genres_response,
@@ -261,7 +261,7 @@ def _run_batched_fetch(
             futures = {executor.submit(fetch_fn, item): item for item in batch}
             for future in as_completed(futures):
                 rec_id, data, is_deleted = future.result()
-                if rec_id is None:
+                if rec_id is None and data is None:
                     continue
                 if is_deleted and not soft_delete_on_404:
                     logger.warning(
@@ -299,7 +299,6 @@ def _fetch_one_detail(
     detail_endpoint,
     item_id,
     append_to_response,
-    require_non_empty_id,
 ):
     endpoint = detail_endpoint.format(id=item_id)
     params = {"append_to_response": append_to_response} if append_to_response else None
@@ -310,7 +309,6 @@ def _fetch_one_detail(
         resp["data"],
         entity=entity,
         endpoint=endpoint,
-        require_non_empty_id=require_non_empty_id,
     )
     return item_id, data, False
 
@@ -330,7 +328,7 @@ def _extract_full_refresh(
     response_key = entity_cfg.get("response_key", "genres")
     resp = api_client.get_json(endpoint, allow_404_soft_delete=False)
     items = validate_genres_response(resp["data"], response_key, endpoint)
-    records = [make_record(item["id"], item, run_id, is_deleted=False) for item in items]
+    records = [make_record(item.get("id"), item, run_id, is_deleted=False) for item in items]
 
     count = write_parquet_file(records, output_path, compression=compression)
     if state_store is not None:
@@ -373,7 +371,6 @@ def _extract_incremental_changes(
     incremental_cfg = extract_cfg.get("incremental") or {}
     checkpoint_cfg = extract_cfg.get("checkpoint") or {}
     api_cfg = extract_cfg.get("api") or {}
-    validation_cfg = extract_cfg.get("validation") or {}
 
     start_date, end_date = compute_date_window(
         mode=mode,
@@ -420,7 +417,6 @@ def _extract_incremental_changes(
 
     detail_endpoint = entity_cfg["detail_endpoint"]
     append_to_response = entity_cfg.get("append_to_response")
-    require_non_empty_id = bool(validation_cfg.get("require_non_empty_id", True))
 
     total_count, soft_deleted_count = _run_batched_fetch(
         items=remaining_ids,
@@ -430,7 +426,6 @@ def _extract_incremental_changes(
             detail_endpoint,
             item_id,
             append_to_response,
-            require_non_empty_id,
         ),
         batch_size=int(checkpoint_cfg.get("detail_batch_size", 100)),
         max_concurrency=int(api_cfg.get("max_concurrency", 5)),
@@ -477,7 +472,6 @@ def _fetch_one_season_detail(
     tv_id,
     season_number,
     fallback_id,
-    require_non_empty_id,
 ):
     endpoint = detail_endpoint.format(series_id=tv_id, season_number=season_number)
     resp = api_client.get_json(endpoint, allow_404_soft_delete=True)
@@ -487,10 +481,9 @@ def _fetch_one_season_detail(
         resp["data"],
         entity="tv_seasons",
         endpoint=endpoint,
-        require_non_empty_id=require_non_empty_id,
     )
-    data["tv_id"] = tv_id
-    return data["id"], data, False
+    rec_id = data.get("id") if isinstance(data.get("id"), int) and not isinstance(data.get("id"), bool) else fallback_id
+    return rec_id, data, False
 
 
 def _extract_cascading_seasons(
@@ -524,7 +517,6 @@ def _extract_cascading_seasons(
             if row["is_deleted"] or not row["payload"]:
                 continue
             tv_data = json.loads(row["payload"])
-            tv_id = tv_data.get("id")
             for season in tv_data.get("seasons") or []:
                 if not isinstance(season, dict):
                     continue
@@ -533,10 +525,8 @@ def _extract_cascading_seasons(
                     continue
                 season_id = season.get("id")
                 if isinstance(season_id, bool) or not isinstance(season_id, int):
-                    continue
-                enriched = dict(season)
-                enriched["tv_id"] = tv_id
-                records.append(make_record(season_id, enriched, run_id, is_deleted=False))
+                    season_id = None
+                records.append(make_record(season_id, season, run_id, is_deleted=False))
 
         count = write_parquet_file(records, output_path, compression=compression)
         if state_store is not None:
@@ -587,8 +577,6 @@ def _extract_cascading_seasons(
 
     api_cfg = extract_cfg.get("api") or {}
     checkpoint_cfg = extract_cfg.get("checkpoint") or {}
-    validation_cfg = extract_cfg.get("validation") or {}
-    require_non_empty_id = bool(validation_cfg.get("require_non_empty_id", True))
     detail_endpoint = entity_cfg["detail_endpoint"]
 
     total_count, soft_deleted_count = _run_batched_fetch(
@@ -599,7 +587,6 @@ def _extract_cascading_seasons(
             entry[1][0],
             entry[1][1],
             entry[1][2],
-            require_non_empty_id,
         ),
         batch_size=int(checkpoint_cfg.get("detail_batch_size", 100)),
         max_concurrency=int(api_cfg.get("max_concurrency", 5)),
@@ -657,8 +644,9 @@ def extract_entity(
 ):
     log = logger or get_extract_logger()
     extract_cfg = config["extract"]
-    load_upsert_cfg = (config.get("load") or {}).get("upsert") or {}
-    soft_delete_on_404 = bool(load_upsert_cfg.get("soft_delete_on_404", True))
+    load_cfg = config.get("load") or {}
+    append_cfg = load_cfg.get("append") or load_cfg.get("upsert") or {}
+    soft_delete_on_404 = bool(append_cfg.get("soft_delete_on_404", True))
 
     entity_cfg = extract_cfg["entities"][entity]
     storage_cfg = extract_cfg.get("storage") or {}
