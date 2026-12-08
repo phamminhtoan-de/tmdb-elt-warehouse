@@ -3,9 +3,9 @@ CREATE SCHEMA IF NOT EXISTS bronze;
 
 CREATE TABLE IF NOT EXISTS metadata.pipeline_watermarks (
     entity TEXT PRIMARY KEY,
-    last_synced_date DATE NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_run_id TEXT NOT NULL
+    run_id TEXT NOT NULL
+    synced_date DATE NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS metadata.pipeline_checkpoints (
@@ -21,52 +21,56 @@ CREATE TABLE IF NOT EXISTS metadata.pipeline_checkpoints (
     PRIMARY KEY (run_id, entity, phase)
 );
 
+CREATE TABLE IF NOT EXISTS metadata.ingestion_batches (
+    batch_id TEXT NOT NULL,
+    entity TEXT NOT NULL,
+    status TEXT NOT NULL,
+    records_loaded INT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (batch_id, entity)
+);
+
 CREATE TABLE IF NOT EXISTS bronze.movie_genres (
-    id BIGINT PRIMARY KEY,
+    id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     batch_id TEXT NOT NULL,
     extracted_at TIMESTAMPTZ NOT NULL,
-    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_movie_genres_payload CHECK (is_deleted OR payload IS NOT NULL)
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS bronze.movies (
-    id BIGINT PRIMARY KEY,
+    id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     batch_id TEXT NOT NULL,
     extracted_at TIMESTAMPTZ NOT NULL,
-    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_movies_payload CHECK (is_deleted OR payload IS NOT NULL)
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS bronze.tv (
-    id BIGINT PRIMARY KEY,
+    id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     batch_id TEXT NOT NULL,
     extracted_at TIMESTAMPTZ NOT NULL,
-    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_tv_payload CHECK (is_deleted OR payload IS NOT NULL)
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS bronze.tv_seasons (
-    id BIGINT PRIMARY KEY,
+    id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     batch_id TEXT NOT NULL,
     extracted_at TIMESTAMPTZ NOT NULL,
-    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_tv_seasons_payload CHECK (is_deleted OR payload IS NOT NULL)
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS bronze.people (
-    id BIGINT PRIMARY KEY,
+    id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
     batch_id TEXT NOT NULL,
     extracted_at TIMESTAMPTZ NOT NULL,
-    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_people_payload CHECK (is_deleted OR payload IS NOT NULL)
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
