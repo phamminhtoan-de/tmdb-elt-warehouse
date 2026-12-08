@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 from src.config.settings import BASE_DIR
 from src.logger import get_extract_logger
 from src.parquet_writer import (
+    cleanup_batch_work_dir,
     make_record,
     merge_batch_parts,
     next_part_index,
@@ -123,8 +124,13 @@ def read_extract_metadata(parquet_path):
     meta_path = extract_metadata_path(parquet_path)
     if not meta_path.is_file():
         return None
-    data = json.loads(meta_path.read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"File metadata Extract bị lỗi tại {meta_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"File metadata Extract không hợp lệ tại {meta_path}")
+    return data
 
 
 def _save_changed_ids_file(filepath, ids_set):
@@ -320,7 +326,7 @@ def _run_batched_fetch(
         work_dir,
         output_path,
         compression=compression,
-        cleanup_parts=True,
+        cleanup_parts=False,
     )
 
 
@@ -488,6 +494,7 @@ def _extract_incremental_changes(
             last_processed_id=max(changed_ids) if changed_ids else last_processed_id,
             parquet_path=str(output_path),
         )
+    cleanup_batch_work_dir(work_dir)
 
     logger.info(
         "Hoàn tất extract %s | rows=%d | soft_deleted=%d | path=%s",
@@ -653,6 +660,7 @@ def _extract_cascading_seasons(
             last_processed_id=len(targets) - 1 if targets else last_processed_idx,
             parquet_path=str(output_path),
         )
+    cleanup_batch_work_dir(work_dir)
 
     logger.info(
         "Hoàn tất cascading %s (detail) | rows=%d | soft_deleted=%d | path=%s",

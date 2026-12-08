@@ -77,6 +77,20 @@ def write_batch_part(records, work_dir, part_index, compression="snappy"):
     return part_path
 
 
+def cleanup_batch_work_dir(work_dir):
+    directory = Path(work_dir)
+    if not directory.is_dir():
+        return
+    for part_path in directory.glob("part_*.parquet"):
+        part_path.unlink(missing_ok=True)
+    changed_ids_file = directory / "changed_ids.json"
+    changed_ids_file.unlink(missing_ok=True)
+    try:
+        directory.rmdir()
+    except OSError:
+        pass
+
+
 def merge_batch_parts(work_dir, final_filepath, compression="snappy", cleanup_parts=True):
     directory = Path(work_dir)
     part_files = sorted(directory.glob("part_*.parquet")) if directory.is_dir() else []
@@ -90,14 +104,7 @@ def merge_batch_parts(work_dir, final_filepath, compression="snappy", cleanup_pa
     row_count = write_parquet_file(merged_records, final_filepath, compression=compression)
     soft_deleted_count = sum(1 for r in merged_records if r["is_deleted"])
 
-    if cleanup_parts and directory.is_dir():
-        for part_path in part_files:
-            part_path.unlink(missing_ok=True)
-        changed_ids_file = directory / "changed_ids.json"
-        changed_ids_file.unlink(missing_ok=True)
-        try:
-            directory.rmdir()
-        except OSError:
-            pass
+    if cleanup_parts:
+        cleanup_batch_work_dir(directory)
 
     return row_count, soft_deleted_count
