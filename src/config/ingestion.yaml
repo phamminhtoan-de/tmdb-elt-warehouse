@@ -25,7 +25,6 @@ extract:
       no_retry_statuses: [401, 403]
       soft_delete_status: 404
   incremental:
-    max_chunk_days: 14
     lookback_days: 1
     initial_backfill_days: 1
     include_adult: false
@@ -38,16 +37,16 @@ extract:
     allow_zero_records: true
   entities:
     movie_genres:
-      strategy: full_refresh
+      strategy: full
       endpoint: /genre/movie/list
       response_key: genres
     movies:
-      strategy: incremental_changes
+      strategy: incremental
       changes_endpoint: /movie/changes
       detail_endpoint: /movie/{id}
       append_to_response: credits,translations,reviews,watch/providers
     tv:
-      strategy: incremental_changes
+      strategy: incremental
       changes_endpoint: /tv/changes
       detail_endpoint: /tv/{id}
       append_to_response: credits
@@ -58,7 +57,7 @@ extract:
       fetch_season_details: false
       skip_season_zero: true
     people:
-      strategy: incremental_changes
+      strategy: incremental
       changes_endpoint: /person/changes
       detail_endpoint: /person/{id}
       append_to_response: combined_credits,images

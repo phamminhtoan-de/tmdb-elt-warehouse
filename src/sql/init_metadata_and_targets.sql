@@ -3,9 +3,9 @@ CREATE SCHEMA IF NOT EXISTS bronze;
 
 CREATE TABLE IF NOT EXISTS metadata.pipeline_watermarks (
     entity TEXT PRIMARY KEY,
+    sync_date DATE NOT NULL,
+    sync_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     run_id TEXT NOT NULL
-    synced_date DATE NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS metadata.pipeline_checkpoints (
