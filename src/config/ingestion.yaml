@@ -35,7 +35,6 @@ extract:
     page_flush_interval: 5
     detail_batch_size: 100
   validation:
-    require_non_empty_id: true
     allow_zero_records: true
   entities:
     movie_genres:
@@ -67,20 +66,15 @@ extract:
 load:
   target_schema: bronze
   metadata_schema: metadata
-  staging:
-    temp_prefix: tmp_stg_
-  upsert:
+  append:
     batch_size: 500
     soft_delete_on_404: true
-    preserve_payload_on_soft_delete: true
   retry:
     max_retries: 3
     base_delay_seconds: 1.0
     max_delay_seconds: 15.0
     jitter: true
   validation:
-    check_duplicate_pk: true
-    check_required_not_null: true
     verify_post_load_counts: true
   entities:
     movie_genres:
