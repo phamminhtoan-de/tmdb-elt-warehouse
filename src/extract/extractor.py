@@ -22,6 +22,9 @@ from src.validators import (
 )
 
 
+TMDB_MAX_CHANGES_WINDOW_DAYS = 14
+
+
 def utc_today():
     return datetime.now(timezone.utc).date()
 
@@ -74,7 +77,7 @@ def compute_date_window(
     return start_date, end_date
 
 
-def split_date_chunks(start_date, end_date, max_chunk_days=14):
+def split_date_chunks(start_date, end_date, max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS):
     start = parse_utc_date(start_date)
     end = parse_utc_date(end_date)
     if start is None or end is None or start > end:
@@ -94,6 +97,34 @@ def split_date_chunks(start_date, end_date, max_chunk_days=14):
         chunks.append((cur, chunk_end))
         cur = chunk_end + timedelta(days=1)
     return chunks
+
+
+def extract_metadata_path(parquet_path):
+    path = Path(parquet_path)
+    return path.with_name(f"{path.stem}_metadata.json")
+
+
+def write_extract_metadata(parquet_path, run_id, entity, start_date, end_date):
+    meta_path = extract_metadata_path(parquet_path)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": str(run_id),
+        "entity": str(entity),
+        "start_date": parse_utc_date(start_date).isoformat(),
+        "end_date": parse_utc_date(end_date).isoformat(),
+    }
+    tmp_path = meta_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(meta_path)
+    return meta_path
+
+
+def read_extract_metadata(parquet_path):
+    meta_path = extract_metadata_path(parquet_path)
+    if not meta_path.is_file():
+        return None
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
 
 
 def _save_changed_ids_file(filepath, ids_set):
@@ -331,6 +362,7 @@ def _extract_full_refresh(
     records = [make_record(item.get("id"), item, run_id, is_deleted=False) for item in items]
 
     count = write_parquet_file(records, output_path, compression=compression)
+    meta_path = write_extract_metadata(output_path, run_id, entity, window_end_date, window_end_date)
     if state_store is not None:
         state_store.save_checkpoint(
             run_id=run_id,
@@ -343,6 +375,7 @@ def _extract_full_refresh(
     logger.info("Hoàn tất full_refresh %s | rows=%d | path=%s", entity, count, output_path)
     return {
         "parquet_path": str(output_path),
+        "metadata_path": str(meta_path),
         "record_count": count,
         "soft_deleted_count": 0,
         "window_start_date": window_end_date,
@@ -356,6 +389,7 @@ def _extract_incremental_changes(
     extract_cfg,
     soft_delete_on_404,
     run_id,
+    run_date_utc,
     output_path,
     work_dir,
     compression,
@@ -378,9 +412,13 @@ def _extract_incremental_changes(
         incremental_cfg=incremental_cfg,
         start_date_override=start_date_override,
         end_date_override=end_date_override,
+        today_utc=run_date_utc,
     )
-    max_chunk_days = int(incremental_cfg.get("max_chunk_days", 14))
-    date_chunks = split_date_chunks(start_date, end_date, max_chunk_days=max_chunk_days)
+    date_chunks = split_date_chunks(
+        start_date,
+        end_date,
+        max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
+    )
 
     logger.info(
         "Extract %s | mode=%s | window=%s..%s | chunks=%d",
@@ -440,6 +478,7 @@ def _extract_incremental_changes(
         logger=logger,
     )
 
+    meta_path = write_extract_metadata(output_path, run_id, entity, start_date, end_date)
     if state_store is not None:
         state_store.save_checkpoint(
             run_id=run_id,
@@ -459,6 +498,7 @@ def _extract_incremental_changes(
     )
     return {
         "parquet_path": str(output_path),
+        "metadata_path": str(meta_path),
         "record_count": total_count,
         "soft_deleted_count": soft_deleted_count,
         "window_start_date": start_date,
@@ -529,6 +569,7 @@ def _extract_cascading_seasons(
                 records.append(make_record(season_id, season, run_id, is_deleted=False))
 
         count = write_parquet_file(records, output_path, compression=compression)
+        meta_path = write_extract_metadata(output_path, run_id, entity, window_end_date, window_end_date)
         if state_store is not None:
             state_store.save_checkpoint(
                 run_id=run_id,
@@ -540,6 +581,7 @@ def _extract_cascading_seasons(
         logger.info("Hoàn tất cascading %s (summary) | rows=%d | path=%s", entity, count, output_path)
         return {
             "parquet_path": str(output_path),
+            "metadata_path": str(meta_path),
             "record_count": count,
             "soft_deleted_count": 0,
             "window_start_date": window_end_date,
@@ -601,6 +643,7 @@ def _extract_cascading_seasons(
         logger=logger,
     )
 
+    meta_path = write_extract_metadata(output_path, run_id, entity, window_end_date, window_end_date)
     if state_store is not None:
         state_store.save_checkpoint(
             run_id=run_id,
@@ -620,6 +663,7 @@ def _extract_cascading_seasons(
     )
     return {
         "parquet_path": str(output_path),
+        "metadata_path": str(meta_path),
         "record_count": total_count,
         "soft_deleted_count": soft_deleted_count,
         "window_start_date": window_end_date,
@@ -658,9 +702,9 @@ def extract_entity(
     work_dir = run_dir / entity
 
     strategy = entity_cfg["strategy"]
-    default_end = parse_utc_date(end_date_override) or utc_today()
+    default_end = parse_utc_date(end_date_override) or parse_utc_date(run_date_utc) or utc_today()
 
-    if strategy == "full_refresh":
+    if strategy == "full":
         return _extract_full_refresh(
             entity=entity,
             entity_cfg=entity_cfg,
@@ -673,13 +717,14 @@ def extract_entity(
             logger=log,
         )
 
-    if strategy == "incremental_changes":
+    if strategy == "incremental":
         return _extract_incremental_changes(
             entity=entity,
             entity_cfg=entity_cfg,
             extract_cfg=extract_cfg,
             soft_delete_on_404=soft_delete_on_404,
             run_id=run_id,
+            run_date_utc=run_date_utc,
             output_path=output_path,
             work_dir=work_dir,
             compression=compression,
