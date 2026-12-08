@@ -13,7 +13,7 @@ from src.config.settings import (
     DB_USER,
     SQL_INIT_PATH,
 )
-from src.monitoring.logger import get_load_logger
+from src.logger import get_load_logger
 
 RETRYABLE_DB_ERRORS = (
     psycopg2.OperationalError,
