@@ -4,74 +4,12 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 import pyarrow.parquet as pq
 
-from src.monitoring.logger import get_load_logger
-from src.validation.validators import (
-    validate_post_load,
-    validate_pre_load,
-)
+from src.logger import get_load_logger
+from src.store import StateStore
+from src.validators import validate_post_load_count
 
 
-def create_staging_table(cur, staging_table):
-    query = sql.SQL(
-        """
-        CREATE TEMP TABLE {stg} (
-            id BIGINT,
-            payload JSONB,
-            is_deleted BOOLEAN,
-            batch_id TEXT,
-            extracted_at TIMESTAMPTZ
-        ) ON COMMIT DROP
-        """
-    ).format(stg=sql.Identifier(staging_table))
-    cur.execute(query)
-
-
-def insert_into_staging(cur, staging_table, rows, batch_size=500):
-    query = sql.SQL(
-        """
-        INSERT INTO {stg} (
-            id,
-            payload,
-            is_deleted,
-            batch_id,
-            extracted_at
-        )
-        VALUES %s
-        """
-    ).format(stg=sql.Identifier(staging_table))
-
-    execute_values(
-        cur,
-        query,
-        rows,
-        template="(%s, %s::jsonb, %s, %s, %s)",
-        page_size=int(batch_size),
-    )
-
-
-def merge_staging_to_target(
-    cur,
-    staging_table,
-    target_schema,
-    target_table,
-    preserve_payload_on_soft_delete=True,
-):
-    stg = sql.Identifier(staging_table)
-    schema_id = sql.Identifier(target_schema)
-    table_id = sql.Identifier(target_table)
-
-    if preserve_payload_on_soft_delete:
-        payload_expr = sql.SQL(
-            """
-            CASE
-                WHEN EXCLUDED.is_deleted THEN COALESCE({schema}.{table}.payload, EXCLUDED.payload)
-                ELSE EXCLUDED.payload
-            END
-            """
-        ).format(schema=schema_id, table=table_id)
-    else:
-        payload_expr = sql.SQL("EXCLUDED.payload")
-
+def append_to_target(cur, target_schema, target_table, rows, batch_size=500):
     query = sql.SQL(
         """
         INSERT INTO {schema}.{table} (
@@ -82,28 +20,26 @@ def merge_staging_to_target(
             extracted_at,
             loaded_at
         )
-        SELECT
-            id,
-            payload,
-            is_deleted,
-            batch_id,
-            extracted_at,
-            NOW()
-        FROM {stg}
-        ON CONFLICT (id) DO UPDATE SET
-            payload = {payload_expr},
-            is_deleted = EXCLUDED.is_deleted,
-            batch_id = EXCLUDED.batch_id,
-            extracted_at = EXCLUDED.extracted_at,
-            loaded_at = NOW()
+        VALUES %s
         """
     ).format(
-        schema=schema_id,
-        table=table_id,
-        stg=stg,
-        payload_expr=payload_expr,
+        schema=sql.Identifier(target_schema),
+        table=sql.Identifier(target_table),
     )
-    cur.execute(query)
+
+    chunk_size = max(1, int(batch_size))
+    inserted_total = 0
+    for offset in range(0, len(rows), chunk_size):
+        chunk = rows[offset : offset + chunk_size]
+        execute_values(
+            cur,
+            query,
+            chunk,
+            template="(%s, %s::jsonb, %s, %s, %s, NOW())",
+            page_size=len(chunk),
+        )
+        inserted_total += max(0, cur.rowcount)
+    return inserted_total
 
 
 def _parse_utc_ts(value):
@@ -126,7 +62,7 @@ def _read_parquet_rows(parquet_path):
             (
                 int(row["id"]) if row["id"] is not None else None,
                 row["payload"],
-                bool(row["is_deleted"]) if row["is_deleted"] is not None else None,
+                bool(row["is_deleted"]) if row["is_deleted"] is not None else False,
                 str(row["batch_id"]) if row["batch_id"] is not None else None,
                 _parse_utc_ts(row["extracted_at"]) if row["extracted_at"] is not None else None,
             )
@@ -140,77 +76,101 @@ def load_parquet_to_target(
     parquet_path,
     run_id,
     load_config,
+    state_store=None,
+    synced_date=None,
     logger=None,
     rows_override=None,
 ):
     log = logger or get_load_logger()
     target_schema = load_config["target_schema"]
-    entity_cfg = load_config["entities"][entity]
-    target_table = entity_cfg["table"]
+    metadata_schema = load_config["metadata_schema"]
+    target_table = load_config["entities"][entity]["table"]
 
-    staging_cfg = load_config.get("staging") or {}
-    upsert_cfg = load_config.get("upsert") or {}
+    append_cfg = load_config.get("append") or load_config.get("upsert") or {}
     val_cfg = load_config.get("validation") or {}
 
-    temp_prefix = staging_cfg.get("temp_prefix", "tmp_stg_")
-    staging_table = f"{temp_prefix}{target_table}"
-    batch_size = int(upsert_cfg.get("batch_size", 500))
-    soft_delete_on_404 = bool(upsert_cfg.get("soft_delete_on_404", True))
-    preserve_payload = bool(upsert_cfg.get("preserve_payload_on_soft_delete", True))
-
-    check_dup = bool(val_cfg.get("check_duplicate_pk", True))
-    check_null = bool(val_cfg.get("check_required_not_null", True))
+    batch_size = int(append_cfg.get("batch_size", 500))
+    soft_delete_on_404 = bool(append_cfg.get("soft_delete_on_404", True))
     verify_post = bool(val_cfg.get("verify_post_load_counts", True))
 
     rows = rows_override if rows_override is not None else _read_parquet_rows(parquet_path)
     if not soft_delete_on_404:
         rows = [row for row in rows if not row[2]]
-    if not rows:
-        log.info("Entity %s: 0 dòng cần nạp, bỏ qua upsert", entity)
-        return 0
 
-    batch_id = rows[0][3] or run_id
+    batch_id = str(rows[0][3] if rows and rows[0][3] else run_id)
+    store = state_store or StateStore(conn, metadata_schema=metadata_schema)
 
     try:
         with conn.cursor() as cur:
-            create_staging_table(cur, staging_table)
-            insert_into_staging(cur, staging_table, rows, batch_size=batch_size)
-
-            if check_dup or check_null:
-                validate_pre_load(
-                    cur,
-                    staging_table,
-                    check_duplicate_pk=check_dup,
-                    check_required_not_null=check_null,
+            existing = store.get_batch_status(batch_id, entity, cur=cur, for_update=True)
+            if existing is not None and existing["status"] == "SUCCESS":
+                conn.commit()
+                log.info(
+                    "Batch %s cho %s đã SUCCESS trước đó, bỏ qua không nạp trùng",
+                    batch_id,
+                    entity,
                 )
+                return {
+                    "records_loaded": 0,
+                    "skipped": True,
+                    "batch_id": batch_id,
+                }
 
-            merge_staging_to_target(
-                cur,
-                staging_table,
-                target_schema,
-                target_table,
-                preserve_payload_on_soft_delete=preserve_payload,
-            )
+            store.upsert_batch_status(batch_id, entity, "RUNNING", records_loaded=0, cur=cur)
 
-            if verify_post:
-                validate_post_load(
+            inserted_count = 0
+            if rows:
+                inserted_count = append_to_target(
                     cur,
-                    staging_table,
                     target_schema,
                     target_table,
+                    rows,
+                    batch_size=batch_size,
+                )
+
+            if verify_post:
+                validate_post_load_count(
+                    actual_count=inserted_count,
+                    expected_count=len(rows),
+                    target_schema=target_schema,
+                    target_table=target_table,
                     batch_id=batch_id,
                 )
 
+            store.upsert_batch_status(
+                batch_id,
+                entity,
+                "SUCCESS",
+                records_loaded=len(rows),
+                cur=cur,
+            )
+
+            if synced_date is not None:
+                store.update_watermark(entity, synced_date, batch_id, cur=cur)
+
         conn.commit()
         log.info(
-            "Đã nạp idempotent %d dòng vào %s.%s (batch_id=%s)",
+            "Đã Blind Append %d dòng vào %s.%s và chốt SUCCESS + Watermark (batch_id=%s)",
             len(rows),
             target_schema,
             target_table,
             batch_id,
         )
-        return len(rows)
+        return {
+            "records_loaded": len(rows),
+            "skipped": False,
+            "batch_id": batch_id,
+        }
     except Exception:
         conn.rollback()
-        log.exception("Lỗi trong transaction load %s.%s, đã rollback", target_schema, target_table)
+        try:
+            store.upsert_batch_status(batch_id, entity, "FAILED", records_loaded=0)
+        except Exception:
+            pass
+        log.exception(
+            "Lỗi trong transaction load %s.%s (batch_id=%s), đã rollback và giữ nguyên Watermark",
+            target_schema,
+            target_table,
+            batch_id,
+        )
         raise

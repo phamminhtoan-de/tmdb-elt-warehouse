@@ -11,9 +11,9 @@ from src.extract.api_client import TMDBApiClient
 from src.extract.extractor import extract_entity, parse_utc_date, utc_today
 from src.load.database import get_connection, init_metadata_and_targets
 from src.load.loader import load_parquet_to_target
-from src.monitoring.logger import get_extract_logger, get_load_logger
-from src.state.store import StateStore
-from src.validation.validators import validate_parquet_file
+from src.logger import get_extract_logger, get_load_logger
+from src.store import StateStore
+from src.validators import validate_parquet_file, validate_required_entities
 
 
 def init_db_task(
@@ -22,6 +22,7 @@ def init_db_task(
     config_override=None,
 ):
     config = config_override if config_override is not None else load_ingestion_config(config_path)
+    validate_required_entities(config)
     load_cfg = config["load"]
     load_logger = get_load_logger()
 
@@ -59,6 +60,7 @@ def run_extract_task(
     config_override=None,
 ):
     config = config_override if config_override is not None else load_ingestion_config(config_path)
+    validate_required_entities(config)
     extract_cfg = config["extract"]
     load_cfg = config["load"]
 
@@ -177,6 +179,7 @@ def run_load_task(
     config_override=None,
 ):
     config = config_override if config_override is not None else load_ingestion_config(config_path)
+    validate_required_entities(config)
     extract_cfg = config["extract"]
     load_cfg = config["load"]
 
@@ -196,20 +199,22 @@ def run_load_task(
         conn = get_connection(retry_config=load_cfg.get("retry"), logger=load_logger)
 
     try:
-        loaded_count = load_parquet_to_target(
+        store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
+        load_result = load_parquet_to_target(
             conn=conn,
             entity=entity,
             parquet_path=parquet_path,
             run_id=run_id,
             load_config=load_cfg,
+            state_store=store,
+            synced_date=parsed_synced_date,
             logger=load_logger,
         )
-        store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
-        store.update_watermark(entity, parsed_synced_date, run_id)
         return {
             "entity": entity,
             "run_id": run_id,
-            "records_loaded": int(loaded_count),
+            "records_loaded": int(load_result["records_loaded"]),
+            "skipped": bool(load_result["skipped"]),
             "synced_date": parsed_synced_date.isoformat(),
         }
     finally:
