@@ -2,6 +2,7 @@ from psycopg2 import sql
 
 VALID_PHASES = {"change_list", "detail_fetch"}
 VALID_CHECKPOINT_STATUSES = {"IN_PROGRESS", "COMPLETED", "FAILED"}
+VALID_BATCH_STATUSES = {"RUNNING", "SUCCESS", "FAILED"}
 
 
 class StateStore:
@@ -23,7 +24,7 @@ class StateStore:
             row = cur.fetchone()
         return row[0] if row else None
 
-    def update_watermark(self, entity, last_synced_date, run_id):
+    def update_watermark(self, entity, last_synced_date, run_id, cur=None):
         query = sql.SQL(
             """
             INSERT INTO {schema}.pipeline_watermarks (
@@ -40,8 +41,65 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        with self.conn.cursor() as cur:
+        if cur is not None:
             cur.execute(query, (entity, last_synced_date, run_id))
+            return
+
+        with self.conn.cursor() as own_cur:
+            own_cur.execute(query, (entity, last_synced_date, run_id))
+        self.conn.commit()
+
+    def get_batch_status(self, batch_id, entity, cur=None, for_update=False):
+        clause = "FOR UPDATE" if for_update else ""
+        query = sql.SQL(
+            f"""
+            SELECT status, records_loaded
+            FROM {{schema}}.ingestion_batches
+            WHERE batch_id = %s AND entity = %s
+            {clause}
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+
+        if cur is not None:
+            cur.execute(query, (batch_id, entity))
+            row = cur.fetchone()
+        else:
+            with self.conn.cursor() as own_cur:
+                own_cur.execute(query, (batch_id, entity))
+                row = own_cur.fetchone()
+
+        if not row:
+            return None
+        return {"status": row[0], "records_loaded": row[1]}
+
+    def upsert_batch_status(self, batch_id, entity, status, records_loaded=0, cur=None):
+        if status not in VALID_BATCH_STATUSES:
+            raise ValueError(f"Trạng thái batch không hợp lệ: {status!r}")
+
+        query = sql.SQL(
+            """
+            INSERT INTO {schema}.ingestion_batches (
+                batch_id,
+                entity,
+                status,
+                records_loaded,
+                updated_at
+            )
+            VALUES (%s, %s, %s, %s, NOW())
+            ON CONFLICT (batch_id, entity) DO UPDATE SET
+                status = EXCLUDED.status,
+                records_loaded = EXCLUDED.records_loaded,
+                updated_at = NOW()
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+
+        params = (str(batch_id), str(entity), status, int(records_loaded))
+        if cur is not None:
+            cur.execute(query, params)
+            return
+
+        with self.conn.cursor() as own_cur:
+            own_cur.execute(query, params)
         self.conn.commit()
 
     def save_checkpoint(
