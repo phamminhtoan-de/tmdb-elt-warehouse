@@ -111,16 +111,13 @@ def run_extract_task(
             parquet_path = detail_cp["parquet_path"]
             validated_count = validate_parquet_file(parquet_path, allow_zero_records=allow_zero)
             meta = read_extract_metadata(parquet_path) or {}
-            synced = (
-                parse_utc_date(meta.get("end_date"))
-                or parsed_end
-                or parse_utc_date(effective_run_date)
-            )
-            window_start = (
-                parse_utc_date(meta.get("start_date"))
-                or parsed_start
-                or synced
-            )
+            explicit_run_date = parse_utc_date(run_date_utc)
+            synced = parse_utc_date(meta.get("end_date")) or parsed_end or explicit_run_date
+            if synced is None:
+                raise ValueError(
+                    f"Thiếu file metadata Extract hoặc ngày chạy để xác định end_date cho {entity}"
+                )
+            window_start = parse_utc_date(meta.get("start_date")) or parsed_start or synced
             extract_logger.info(
                 "Tái sử dụng Parquet đã extract thành công cho %s (run_id=%s): %s",
                 entity,
@@ -201,8 +198,13 @@ def run_load_task(
     if entity not in load_cfg["entities"]:
         raise ValueError(f"Entity không hợp lệ: {entity!r}")
 
-    meta = read_extract_metadata(parquet_path) or {}
-    parsed_synced_date = parse_utc_date(synced_date) or parse_utc_date(meta.get("end_date"))
+    if not parquet_path:
+        raise ValueError("Thiếu tham số 'parquet_path' hợp lệ")
+
+    parsed_synced_date = parse_utc_date(synced_date)
+    if parsed_synced_date is None:
+        meta = read_extract_metadata(parquet_path) or {}
+        parsed_synced_date = parse_utc_date(meta.get("end_date"))
     if parsed_synced_date is None:
         raise ValueError("Thiếu 'synced_date' hoặc file metadata Extract hợp lệ (YYYY-MM-DD UTC)")
 
