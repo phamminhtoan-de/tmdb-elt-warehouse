@@ -8,7 +8,12 @@ from src.config.settings import (
     load_ingestion_config,
 )
 from src.extract.api_client import TMDBApiClient
-from src.extract.extractor import extract_entity, parse_utc_date, utc_today
+from src.extract.extractor import (
+    extract_entity,
+    parse_utc_date,
+    read_extract_metadata,
+    utc_today,
+)
 from src.load.database import get_connection, init_metadata_and_targets
 from src.load.loader import load_parquet_to_target
 from src.logger import get_extract_logger, get_load_logger
@@ -105,7 +110,17 @@ def run_extract_task(
         ):
             parquet_path = detail_cp["parquet_path"]
             validated_count = validate_parquet_file(parquet_path, allow_zero_records=allow_zero)
-            synced = parsed_end or parse_utc_date(effective_run_date)
+            meta = read_extract_metadata(parquet_path) or {}
+            synced = (
+                parse_utc_date(meta.get("end_date"))
+                or parsed_end
+                or parse_utc_date(effective_run_date)
+            )
+            window_start = (
+                parse_utc_date(meta.get("start_date"))
+                or parsed_start
+                or synced
+            )
             extract_logger.info(
                 "Tái sử dụng Parquet đã extract thành công cho %s (run_id=%s): %s",
                 entity,
@@ -118,7 +133,7 @@ def run_extract_task(
                 "parquet_path": str(parquet_path),
                 "record_count": int(validated_count),
                 "soft_deleted_count": 0,
-                "window_start_date": (parsed_start or synced).isoformat(),
+                "window_start_date": window_start.isoformat(),
                 "window_end_date": synced.isoformat(),
             }
 
@@ -173,7 +188,7 @@ def run_load_task(
     entity,
     run_id,
     parquet_path,
-    synced_date,
+    synced_date=None,
     config_path=INGESTION_CONFIG_PATH,
     conn=None,
     config_override=None,
@@ -186,9 +201,10 @@ def run_load_task(
     if entity not in load_cfg["entities"]:
         raise ValueError(f"Entity không hợp lệ: {entity!r}")
 
-    parsed_synced_date = parse_utc_date(synced_date)
+    meta = read_extract_metadata(parquet_path) or {}
+    parsed_synced_date = parse_utc_date(synced_date) or parse_utc_date(meta.get("end_date"))
     if parsed_synced_date is None:
-        raise ValueError("Thiếu tham số 'synced_date' hợp lệ (YYYY-MM-DD UTC)")
+        raise ValueError("Thiếu 'synced_date' hoặc file metadata Extract hợp lệ (YYYY-MM-DD UTC)")
 
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
     validate_parquet_file(parquet_path, allow_zero_records=allow_zero)
