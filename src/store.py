@@ -13,7 +13,7 @@ class StateStore:
     def get_watermark(self, entity):
         query = sql.SQL(
             """
-            SELECT last_synced_date
+            SELECT sync_date
             FROM {schema}.pipeline_watermarks
             WHERE entity = %s
             """
@@ -24,29 +24,31 @@ class StateStore:
             row = cur.fetchone()
         return row[0] if row else None
 
-    def update_watermark(self, entity, last_synced_date, run_id, cur=None):
+    def update_watermark(self, entity, sync_date, run_id, cur=None):
         query = sql.SQL(
             """
             INSERT INTO {schema}.pipeline_watermarks (
                 entity,
-                last_synced_date,
-                updated_at,
-                last_run_id
+                sync_date,
+                sync_at,
+                run_id
             )
             VALUES (%s, %s, NOW(), %s)
             ON CONFLICT (entity) DO UPDATE SET
-                last_synced_date = EXCLUDED.last_synced_date,
-                updated_at = NOW(),
-                last_run_id = EXCLUDED.last_run_id
+                sync_date = EXCLUDED.sync_date,
+                sync_at = NOW(),
+                run_id = EXCLUDED.run_id
+            WHERE {schema}.pipeline_watermarks.sync_date IS NULL
+               OR {schema}.pipeline_watermarks.sync_date < EXCLUDED.sync_date
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
         if cur is not None:
-            cur.execute(query, (entity, last_synced_date, run_id))
+            cur.execute(query, (entity, sync_date, run_id))
             return
 
         with self.conn.cursor() as own_cur:
-            own_cur.execute(query, (entity, last_synced_date, run_id))
+            own_cur.execute(query, (entity, sync_date, run_id))
         self.conn.commit()
 
     def get_batch_status(self, batch_id, entity, cur=None, for_update=False):
