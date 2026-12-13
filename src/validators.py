@@ -1,7 +1,7 @@
-from pathlib import Path
-
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from src.storage import parse_s3_uri
 
 
 class ExtractValidationError(Exception):
@@ -17,7 +17,7 @@ class LoadValidationError(Exception):
 
 
 EXPECTED_COLUMNS = ["id", "payload", "is_deleted", "batch_id", "extracted_at"]
-REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "tv_seasons", "people")
+REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "people")
 
 
 def validate_required_entities(config, required_entities=REQUIRED_ENTITIES):
@@ -88,43 +88,98 @@ def _is_string_type(arrow_type):
     return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
 
 
-def validate_parquet_file(filepath, expected_count=None, allow_zero_records=True):
-    path = Path(filepath)
-    if not path.is_file():
-        raise ParquetValidationError(f"Không tìm thấy file Parquet: {path}")
-
+def validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
     try:
-        table = pq.read_table(path)
+        table = pq.read_table(pa.BufferReader(data))
     except Exception as exc:
-        raise ParquetValidationError(f"Không thể đọc file Parquet {path}: {exc}") from exc
+        raise ParquetValidationError(f"Không thể đọc dữ liệu Parquet {label}: {exc}") from exc
 
     actual_columns = list(table.schema.names)
     if actual_columns != EXPECTED_COLUMNS:
         raise ParquetValidationError(
-            f"Schema cột không khớp tại {path}: nhận {actual_columns}, cần {EXPECTED_COLUMNS}"
+            f"Schema cột không khớp tại {label}: nhận {actual_columns}, cần {EXPECTED_COLUMNS}"
         )
 
     schema = table.schema
     if not pa.types.is_int64(schema.field("id").type):
-        raise ParquetValidationError(f"Cột 'id' phải là int64 tại {path}")
+        raise ParquetValidationError(f"Cột 'id' phải là int64 tại {label}")
     if not _is_string_type(schema.field("payload").type):
-        raise ParquetValidationError(f"Cột 'payload' phải là string tại {path}")
+        raise ParquetValidationError(f"Cột 'payload' phải là string tại {label}")
     if not pa.types.is_boolean(schema.field("is_deleted").type):
-        raise ParquetValidationError(f"Cột 'is_deleted' phải là bool tại {path}")
+        raise ParquetValidationError(f"Cột 'is_deleted' phải là bool tại {label}")
     if not _is_string_type(schema.field("batch_id").type):
-        raise ParquetValidationError(f"Cột 'batch_id' phải là string tại {path}")
+        raise ParquetValidationError(f"Cột 'batch_id' phải là string tại {label}")
     if not _is_string_type(schema.field("extracted_at").type):
-        raise ParquetValidationError(f"Cột 'extracted_at' phải là string tại {path}")
+        raise ParquetValidationError(f"Cột 'extracted_at' phải là string tại {label}")
 
     num_rows = table.num_rows
     if expected_count is not None and num_rows != expected_count:
         raise ParquetValidationError(
-            f"Số dòng Parquet không khớp tại {path}: có {num_rows}, kỳ vọng {expected_count}"
+            f"Số dòng Parquet không khớp tại {label}: có {num_rows}, kỳ vọng {expected_count}"
         )
     if not allow_zero_records and num_rows == 0:
-        raise ParquetValidationError(f"File Parquet rỗng (0 dòng) tại {path}")
+        raise ParquetValidationError(f"Dữ liệu Parquet rỗng (0 dòng) tại {label}")
 
     return num_rows
+
+
+def validate_run_parquet_dataset(storage, run_uri, expected_count=None, allow_zero_records=True):
+    bucket, prefix = parse_s3_uri(run_uri)
+    if bucket != storage.bucket:
+        raise ParquetValidationError(
+            f"Bucket không khớp tại {run_uri}: nhận {bucket}, kỳ vọng {storage.bucket}"
+        )
+    normalized_prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
+    success_key = f"{normalized_prefix}_SUCCESS"
+
+    if not storage.exists(success_key):
+        raise ParquetValidationError(f"Thiếu marker _SUCCESS tại {storage.build_uri(success_key)}")
+
+    try:
+        manifest = storage.get_json(success_key)
+    except Exception as exc:
+        raise ParquetValidationError(f"Không thể đọc manifest _SUCCESS tại {success_key}: {exc}") from exc
+
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("parts"), list):
+        raise ParquetValidationError(f"Manifest _SUCCESS không hợp lệ tại {success_key}")
+    if "total_records" not in manifest or isinstance(manifest["total_records"], bool):
+        raise ParquetValidationError(f"Manifest _SUCCESS thiếu 'total_records' tại {success_key}")
+
+    total_rows = 0
+    total_soft_deleted = 0
+    for part in manifest["parts"]:
+        if not isinstance(part, dict) or not part.get("object_key"):
+            raise ParquetValidationError(f"Thông tin part không hợp lệ trong {success_key}: {part!r}")
+        object_key = part["object_key"]
+        if not storage.exists(object_key):
+            raise ParquetValidationError(f"Thiếu file part trên MinIO: {object_key}")
+        data = storage.get_bytes(object_key)
+        part_rows = validate_parquet_bytes(
+            data,
+            expected_count=part.get("record_count"),
+            allow_zero_records=True,
+            label=object_key,
+        )
+        total_rows += part_rows
+        total_soft_deleted += int(part.get("soft_deleted_count", 0))
+
+    manifest_total = int(manifest["total_records"])
+    if total_rows != manifest_total:
+        raise ParquetValidationError(
+            f"Tổng số dòng trong các part ({total_rows}) không khớp manifest ({manifest_total}) tại {run_uri}"
+        )
+    if expected_count is not None and total_rows != int(expected_count):
+        raise ParquetValidationError(
+            f"Tổng số dòng dataset không khớp tại {run_uri}: có {total_rows}, kỳ vọng {expected_count}"
+        )
+    if not allow_zero_records and total_rows == 0:
+        raise ParquetValidationError(f"Dataset Parquet rỗng (0 dòng) tại {run_uri}")
+
+    return {
+        "manifest": manifest,
+        "record_count": total_rows,
+        "soft_deleted_count": total_soft_deleted,
+    }
 
 
 def validate_post_load_count(actual_count, expected_count, target_schema, target_table, batch_id):

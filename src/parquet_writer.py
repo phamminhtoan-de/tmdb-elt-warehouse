@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
+import io
 import json
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -50,61 +50,13 @@ def _records_to_table(records):
     return pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA)
 
 
-def write_parquet_file(records, filepath, compression="snappy"):
-    target_path = Path(filepath)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+def records_to_parquet_bytes(records, compression="snappy"):
     table = _records_to_table(records)
-    pq.write_table(table, target_path, compression=compression)
-    return table.num_rows
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer, compression=compression)
+    return buffer.getvalue(), table.num_rows
 
 
-def next_part_index(work_dir):
-    directory = Path(work_dir)
-    if not directory.is_dir():
-        return 1
-    indices = []
-    for path in directory.glob("part_*.parquet"):
-        stem = path.stem
-        suffix = stem.removeprefix("part_")
-        if suffix.isdigit():
-            indices.append(int(suffix))
-    return (max(indices) + 1) if indices else 1
-
-
-def write_batch_part(records, work_dir, part_index, compression="snappy"):
-    part_path = Path(work_dir) / f"part_{part_index:04d}.parquet"
-    write_parquet_file(records, part_path, compression=compression)
-    return part_path
-
-
-def cleanup_batch_work_dir(work_dir):
-    directory = Path(work_dir)
-    if not directory.is_dir():
-        return
-    for part_path in directory.glob("part_*.parquet"):
-        part_path.unlink(missing_ok=True)
-    changed_ids_file = directory / "changed_ids.json"
-    changed_ids_file.unlink(missing_ok=True)
-    try:
-        directory.rmdir()
-    except OSError:
-        pass
-
-
-def merge_batch_parts(work_dir, final_filepath, compression="snappy", cleanup_parts=True):
-    directory = Path(work_dir)
-    part_files = sorted(directory.glob("part_*.parquet")) if directory.is_dir() else []
-
-    merged_records = []
-    for part_path in part_files:
-        table = pq.read_table(part_path)
-        for row in table.to_pylist():
-            merged_records.append(row)
-
-    row_count = write_parquet_file(merged_records, final_filepath, compression=compression)
-    soft_deleted_count = sum(1 for r in merged_records if r["is_deleted"])
-
-    if cleanup_parts:
-        cleanup_batch_work_dir(directory)
-
-    return row_count, soft_deleted_count
+def read_parquet_bytes(data):
+    reader = pa.BufferReader(data)
+    return pq.read_table(reader)
