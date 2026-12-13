@@ -4,14 +4,14 @@ pipeline:
     - movie_genres
     - movies
     - tv
-    - tv_seasons
     - people
 
 extract:
   default_mode: incremental
   storage:
-    base_dir: data
+    bucket: tmdb-raw
     compression: snappy
+    retention_days: null
   api:
     timeout_seconds: 15
     max_concurrency: 5
@@ -50,12 +50,6 @@ extract:
       changes_endpoint: /tv/changes
       detail_endpoint: /tv/{id}
       append_to_response: credits
-    tv_seasons:
-      strategy: cascading
-      parent_entity: tv
-      detail_endpoint: /tv/{series_id}/season/{season_number}
-      fetch_season_details: false
-      skip_season_zero: true
     people:
       strategy: incremental
       changes_endpoint: /person/changes
@@ -82,7 +76,5 @@ load:
       table: movies
     tv:
       table: tv
-    tv_seasons:
-      table: tv_seasons
     people:
       table: people

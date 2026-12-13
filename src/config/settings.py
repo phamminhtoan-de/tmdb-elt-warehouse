@@ -7,7 +7,6 @@ import yaml
 BASE_DIR = Path(__file__).resolve().parents[2]
 ENV_PATH = BASE_DIR / ".env"
 LOG_DIR = BASE_DIR / "logs"
-DATA_DIR = BASE_DIR / "data"
 CONFIG_DIR = BASE_DIR / "src" / "config"
 INGESTION_CONFIG_PATH = CONFIG_DIR / "ingestion.yaml"
 SQL_INIT_PATH = BASE_DIR / "src" / "sql" / "init_metadata_and_targets.sql"
@@ -22,6 +21,12 @@ DB_PORT = os.getenv("DB_PORT", "5432")
 DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
+
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY")
+MINIO_BUCKET = os.getenv("MINIO_BUCKET", "tmdb-raw")
+MINIO_SECURE = str(os.getenv("MINIO_SECURE", "false")).strip().lower() in {"1", "true", "yes"}
 
 VALID_EXTRACT_MODES = {"incremental", "full"}
 
@@ -88,13 +93,13 @@ def load_ingestion_config(config_path=INGESTION_CONFIG_PATH):
         "extract.api.requests_per_second",
     )
 
+    storage_cfg = extract_cfg.get("storage") or {}
+    _require_non_empty_str(storage_cfg.get("bucket", MINIO_BUCKET), "extract.storage.bucket")
+    retention_days = storage_cfg.get("retention_days")
+    if retention_days is not None:
+        _require_int(retention_days, "extract.storage.retention_days", min_value=1)
+
     inc_cfg = extract_cfg.get("incremental") or {}
-    _require_int(
-        inc_cfg.get("max_chunk_days", 14),
-        "extract.incremental.max_chunk_days",
-        min_value=1,
-        max_value=14,
-    )
     _require_int(
         inc_cfg.get("lookback_days", 1),
         "extract.incremental.lookback_days",
@@ -125,8 +130,8 @@ def load_ingestion_config(config_path=INGESTION_CONFIG_PATH):
     _require_non_empty_str(load_cfg.get("target_schema"), "load.target_schema")
     _require_non_empty_str(load_cfg.get("metadata_schema"), "load.metadata_schema")
 
-    upsert_cfg = load_cfg.get("upsert") or {}
-    _require_int(upsert_cfg.get("batch_size", 500), "load.upsert.batch_size", min_value=1)
+    append_cfg = load_cfg.get("append") or {}
+    _require_int(append_cfg.get("batch_size", 500), "load.append.batch_size", min_value=1)
 
     load_retry_cfg = load_cfg.get("retry") or {}
     _require_int(load_retry_cfg.get("max_retries", 3), "load.retry.max_retries", min_value=0)
