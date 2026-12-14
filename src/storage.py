@@ -62,22 +62,51 @@ class MinioStorage:
     def build_uri(self, key_or_prefix):
         return f"s3://{self.bucket}/{str(key_or_prefix).lstrip('/')}"
 
-    def ensure_bucket(self, retention_days=None):
+    def ensure_bucket(self, retention_days=None, prefix=""):
         if not self.client.bucket_exists(self.bucket):
             self.client.make_bucket(self.bucket)
 
-        if retention_days is not None and int(retention_days) > 0:
-            config = LifecycleConfig(
-                [
-                    Rule(
-                        ENABLED,
-                        rule_filter=Filter(prefix=""),
-                        rule_id="expire-raw-objects",
-                        expiration=Expiration(days=int(retention_days)),
-                    )
-                ]
+        if retention_days is None or int(retention_days) <= 0:
+            return
+
+        target_days = int(retention_days)
+        normalized_prefix = str(prefix or "").lstrip("/")
+        target_rule_id = (
+            "expire-raw-objects"
+            if not normalized_prefix
+            else f"expire-raw-{normalized_prefix.rstrip('/')}"
+        )
+
+        existing_rules = []
+        try:
+            current_config = self.client.get_bucket_lifecycle(self.bucket)
+            if current_config is not None and current_config.rules:
+                existing_rules = list(current_config.rules)
+        except S3Error as exc:
+            if exc.code not in {"NoSuchLifecycleConfiguration", "NoSuchBucket"}:
+                raise
+
+        for rule in existing_rules:
+            rule_prefix = rule.rule_filter.prefix if rule.rule_filter is not None else ""
+            rule_days = rule.expiration.days if rule.expiration is not None else None
+            if (
+                rule.rule_id == target_rule_id
+                and rule.status == ENABLED
+                and (rule_prefix or "") == normalized_prefix
+                and rule_days == target_days
+            ):
+                return
+
+        updated_rules = [rule for rule in existing_rules if rule.rule_id != target_rule_id]
+        updated_rules.append(
+            Rule(
+                ENABLED,
+                rule_filter=Filter(prefix=normalized_prefix),
+                rule_id=target_rule_id,
+                expiration=Expiration(days=target_days),
             )
-            self.client.set_bucket_lifecycle(self.bucket, config)
+        )
+        self.client.set_bucket_lifecycle(self.bucket, LifecycleConfig(updated_rules))
 
     def put_bytes(self, object_key, data, content_type="application/octet-stream"):
         payload = bytes(data)
