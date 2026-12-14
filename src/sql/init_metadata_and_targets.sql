@@ -1,62 +1,14 @@
-CREATE SCHEMA IF NOT EXISTS metadata;
-CREATE SCHEMA IF NOT EXISTS bronze;
+CREATE SCHEMA IF NOT EXISTS {metadata};
+CREATE SCHEMA IF NOT EXISTS {bronze};
 
-CREATE TABLE IF NOT EXISTS metadata.pipeline_watermarks (
+CREATE TABLE IF NOT EXISTS {metadata}.pipeline_watermarks (
     entity TEXT PRIMARY KEY,
     sync_date DATE NOT NULL,
     sync_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     run_id TEXT NOT NULL
 );
 
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'last_synced_date' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'sync_date' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE metadata.pipeline_watermarks RENAME COLUMN last_synced_date TO sync_date;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'synced_date' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'sync_date' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE metadata.pipeline_watermarks RENAME COLUMN synced_date TO sync_date;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'updated_at' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'sync_at' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE metadata.pipeline_watermarks RENAME COLUMN updated_at TO sync_at;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'last_run_id' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'metadata.pipeline_watermarks'::regclass
-          AND attname = 'run_id' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE metadata.pipeline_watermarks RENAME COLUMN last_run_id TO run_id;
-    END IF;
-END $$;
-
-CREATE TABLE IF NOT EXISTS metadata.pipeline_checkpoints (
+CREATE TABLE IF NOT EXISTS {metadata}.pipeline_checkpoints (
     run_id TEXT NOT NULL,
     entity TEXT NOT NULL,
     phase TEXT NOT NULL,
@@ -71,10 +23,10 @@ CREATE TABLE IF NOT EXISTS metadata.pipeline_checkpoints (
     PRIMARY KEY (run_id, entity, phase)
 );
 
-ALTER TABLE metadata.pipeline_checkpoints ADD COLUMN IF NOT EXISTS start_date DATE;
-ALTER TABLE metadata.pipeline_checkpoints ADD COLUMN IF NOT EXISTS end_date DATE;
+ALTER TABLE {metadata}.pipeline_checkpoints ADD COLUMN IF NOT EXISTS start_date DATE;
+ALTER TABLE {metadata}.pipeline_checkpoints ADD COLUMN IF NOT EXISTS end_date DATE;
 
-CREATE TABLE IF NOT EXISTS metadata.ingestion_batches (
+CREATE TABLE IF NOT EXISTS {metadata}.ingestion_batches (
     batch_id TEXT NOT NULL,
     entity TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -83,7 +35,7 @@ CREATE TABLE IF NOT EXISTS metadata.ingestion_batches (
     PRIMARY KEY (batch_id, entity)
 );
 
-CREATE TABLE IF NOT EXISTS metadata.extract_batches (
+CREATE TABLE IF NOT EXISTS {metadata}.extract_batches (
     run_id TEXT NOT NULL,
     entity TEXT NOT NULL,
     batch_index INT NOT NULL,
@@ -95,9 +47,9 @@ CREATE TABLE IF NOT EXISTS metadata.extract_batches (
     PRIMARY KEY (run_id, entity, batch_index)
 );
 
-ALTER TABLE metadata.extract_batches ADD COLUMN IF NOT EXISTS soft_deleted_count INT NOT NULL DEFAULT 0;
+ALTER TABLE {metadata}.extract_batches ADD COLUMN IF NOT EXISTS soft_deleted_count INT NOT NULL DEFAULT 0;
 
-CREATE TABLE IF NOT EXISTS bronze.movie_genres (
+CREATE TABLE IF NOT EXISTS {bronze}.movie_genres (
     id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
@@ -106,7 +58,7 @@ CREATE TABLE IF NOT EXISTS bronze.movie_genres (
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS bronze.movies (
+CREATE TABLE IF NOT EXISTS {bronze}.movies (
     id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
@@ -115,7 +67,7 @@ CREATE TABLE IF NOT EXISTS bronze.movies (
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS bronze.tv (
+CREATE TABLE IF NOT EXISTS {bronze}.tv (
     id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
@@ -124,7 +76,7 @@ CREATE TABLE IF NOT EXISTS bronze.tv (
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS bronze.people (
+CREATE TABLE IF NOT EXISTS {bronze}.people (
     id BIGINT,
     payload JSONB,
     is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
