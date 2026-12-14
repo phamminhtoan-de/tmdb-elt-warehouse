@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import sys
 
 from src.config.settings import (
     MINIO_ACCESS_KEY,
@@ -9,6 +10,7 @@ from src.config.settings import (
     TMDB_ACCESS_TOKEN,
     TMDB_BASE_URL,
     load_ingestion_config,
+    validate_config,
 )
 from src.extract.api_client import TMDBApiClient
 from src.load.database import get_connection
@@ -19,6 +21,7 @@ from src.tasks import init_db_task, run_extract_task
 
 def main():
     config = load_ingestion_config()
+    validate_config(config)
     extract_cfg = config["extract"]
     load_cfg = config["load"]
     storage_cfg = extract_cfg.get("storage") or {}
@@ -55,27 +58,44 @@ def main():
         extract_logger.info("Bắt đầu Extract | run_id=%s | entities=%s", run_id, run_order)
 
         for entity in run_order:
-            res = run_extract_task(
-                entity=entity,
-                run_id=run_id,
-                run_date_utc=run_date_utc,
-                api_client=api_client,
-                conn=conn,
-                config_override=config,
-                storage=storage,
-            )
-            results[entity] = res
-            extract_logger.info(
-                "Xong %s | rows=%d | soft_deleted=%d | window=%s..%s | uri=%s",
-                entity,
-                res["record_count"],
-                res["soft_deleted_count"],
-                res["window_start_date"],
-                res["window_end_date"],
-                res["parquet_path"],
-            )
+            try:
+                res = run_extract_task(
+                    entity=entity,
+                    run_id=run_id,
+                    run_date_utc=run_date_utc,
+                    api_client=api_client,
+                    conn=conn,
+                    config_override=config,
+                    storage=storage,
+                )
+                results[entity] = {"status": "SUCCESS", **res}
+                extract_logger.info(
+                    "Xong %s | rows=%d | soft_deleted=%d | window=%s..%s | uri=%s",
+                    entity,
+                    res["record_count"],
+                    res["soft_deleted_count"],
+                    res["window_start_date"],
+                    res["window_end_date"],
+                    res["parquet_path"],
+                )
+            except Exception as exc:
+                results[entity] = {"status": "FAILED", "error": str(exc)}
+                extract_logger.exception(
+                    "Lỗi Extract entity %s | run_id=%s",
+                    entity,
+                    run_id,
+                )
 
-        extract_logger.info("Hoàn tất toàn bộ Extract | run_id=%s | tables=%d", run_id, len(results))
+        succeeded = [e for e, r in results.items() if r.get("status") == "SUCCESS"]
+        failed = [e for e, r in results.items() if r.get("status") == "FAILED"]
+        extract_logger.info(
+            "Tổng kết Extract | run_id=%s | success=%d/%d | failed=%d (%s)",
+            run_id,
+            len(succeeded),
+            len(run_order),
+            len(failed),
+            ", ".join(failed) if failed else "none",
+        )
         return results
     finally:
         if api_client is not None:
@@ -85,4 +105,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_results = main()
+    if any(item.get("status") == "FAILED" for item in run_results.values()):
+        sys.exit(1)

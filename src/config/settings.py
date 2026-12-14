@@ -147,3 +147,31 @@ def load_ingestion_config(config_path=INGESTION_CONFIG_PATH):
             raise ValueError(f"Entity '{entity}' thiếu cấu hình trong load.entities")
 
     return raw
+
+
+def validate_config(config=None):
+    storage_cfg = ((config or {}).get("extract") or {}).get("storage") or {}
+    effective_bucket = storage_cfg.get("bucket") or MINIO_BUCKET
+
+    required = {
+        "TMDB_ACCESS_TOKEN (ACCESS_TOKEN)": TMDB_ACCESS_TOKEN,
+        "DB_HOST": DB_HOST,
+        "DB_PORT": DB_PORT,
+        "DB_NAME": DB_NAME,
+        "DB_USER": DB_USER,
+        "DB_PASSWORD": DB_PASSWORD,
+        "MINIO_ENDPOINT": MINIO_ENDPOINT,
+        "MINIO_ACCESS_KEY": MINIO_ACCESS_KEY,
+        "MINIO_SECRET_KEY": MINIO_SECRET_KEY,
+        "MINIO_BUCKET": effective_bucket,
+    }
+    missing = [name for name, val in required.items() if not str(val or "").strip()]
+    if missing:
+        raise ValueError(f"Thiếu cấu hình bắt buộc trong .env: {', '.join(missing)}")
+
+    try:
+        port = int(DB_PORT)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Cấu hình DB_PORT không hợp lệ: {DB_PORT!r}") from exc
+    if port <= 0 or port > 65535:
+        raise ValueError(f"Cấu hình DB_PORT phải nằm trong khoảng 1..65535, nhận được: {port}")
