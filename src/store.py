@@ -1,6 +1,6 @@
 from psycopg2 import sql
 
-VALID_PHASES = {"change_list", "detail_fetch"}
+VALID_PHASES = {"change_list", "detail_fetch", "remaining_ids"}
 VALID_CHECKPOINT_STATUSES = {"IN_PROGRESS", "COMPLETED", "FAILED"}
 VALID_BATCH_STATUSES = {"PENDING", "RUNNING", "SUCCESS", "FAILED"}
 VALID_EXTRACT_BATCH_STATUSES = {"PENDING", "SUCCESS", "FAILED"}
@@ -233,6 +233,37 @@ class StateStore:
                 "updated_at": row[10],
             }
         return result
+
+    def get_pending_remaining_ids_checkpoint(self, entity):
+        query = sql.SQL(
+            """
+            SELECT run_id, entity, phase, chunk_index, last_successful_page,
+                   last_processed_id, parquet_path, start_date, end_date, status, updated_at
+            FROM {schema}.pipeline_checkpoints
+            WHERE entity = %s AND phase = 'remaining_ids' AND status = 'IN_PROGRESS'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+
+        with self.conn.cursor() as cur:
+            cur.execute(query, (entity,))
+            row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "run_id": row[0],
+            "entity": row[1],
+            "phase": row[2],
+            "chunk_index": row[3],
+            "last_successful_page": row[4],
+            "last_processed_id": row[5],
+            "parquet_path": row[6],
+            "start_date": row[7],
+            "end_date": row[8],
+            "status": row[9],
+            "updated_at": row[10],
+        }
 
     def init_extract_batches(self, run_id, entity, batches):
         if not batches:

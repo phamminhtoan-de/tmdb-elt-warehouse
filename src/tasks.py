@@ -11,11 +11,16 @@ from src.config.settings import (
     load_ingestion_config,
 )
 from src.extract.api_client import TMDBApiClient
-from src.extract.extractor import extract_entity, parse_utc_date, utc_today
-from src.load.database import get_connection, init_metadata_and_targets
+from src.extract.extractor import (
+    _load_remaining_ids_object,
+    extract_entity,
+    parse_utc_date,
+    utc_today,
+)
+from src.load.database import get_connection, init_metadata_and_targets, run_transaction_with_retry
 from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger
-from src.storage import MinioStorage, is_s3_uri
+from src.storage import MinioStorage, is_s3_uri, parse_s3_uri
 from src.store import StateStore
 from src.validators import validate_required_entities, validate_run_parquet_dataset
 
@@ -139,6 +144,14 @@ def run_extract_task(
                     f"Thiếu checkpoint end_date hoặc ngày chạy để xác định end_date cho {entity}"
                 )
             window_start = parse_utc_date(detail_cp.get("start_date")) or parsed_start or synced
+            remaining_cp = resume_cps.get("remaining_ids")
+            has_remaining = bool(remaining_cp and remaining_cp.get("status") == "IN_PROGRESS")
+            remaining_count = 0
+            if has_remaining and is_s3_uri(remaining_cp.get("parquet_path")):
+                rem_bucket, rem_key = parse_s3_uri(remaining_cp["parquet_path"])
+                if rem_bucket == active_storage.bucket and active_storage.exists(rem_key):
+                    rem_ids, _, _, _, _ = _load_remaining_ids_object(active_storage, rem_key, 100)
+                    remaining_count = len(rem_ids)
             extract_logger.info(
                 "Tái sử dụng dataset đã extract thành công cho %s (run_id=%s): %s",
                 entity,
@@ -153,6 +166,8 @@ def run_extract_task(
                 "soft_deleted_count": int(verified["soft_deleted_count"]),
                 "window_start_date": window_start.isoformat(),
                 "window_end_date": synced.isoformat(),
+                "remaining_ids_count": remaining_count,
+                "has_remaining_ids": has_remaining,
             }
 
         watermark_date = store.get_watermark(entity)
@@ -187,6 +202,8 @@ def run_extract_task(
             "soft_deleted_count": int(result["soft_deleted_count"]),
             "window_start_date": result["window_start_date"].isoformat(),
             "window_end_date": result["window_end_date"].isoformat(),
+            "remaining_ids_count": int(result.get("remaining_ids_count", 0)),
+            "has_remaining_ids": bool(result.get("has_remaining_ids", False)),
         }
     finally:
         if owns_client:
@@ -221,12 +238,9 @@ def run_load_task(
     validate_run_parquet_dataset(active_storage, parquet_path, allow_zero_records=allow_zero)
 
     load_logger = get_ingestion_logger("load")
-    owns_conn = conn is None
-    if owns_conn:
-        conn = get_connection(retry_config=load_cfg.get("retry"), logger=load_logger)
 
-    try:
-        store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
+    def _execute_load(active_conn):
+        store = StateStore(active_conn, metadata_schema=load_cfg["metadata_schema"])
         parsed_synced_date = parse_utc_date(synced_date)
         if parsed_synced_date is None:
             cp = store.get_checkpoint(run_id, entity, "detail_fetch") or {}
@@ -234,14 +248,23 @@ def run_load_task(
         if parsed_synced_date is None:
             raise ValueError("Thiếu 'synced_date' hoặc checkpoint Extract hợp lệ (YYYY-MM-DD UTC)")
 
+        remaining_cp = store.get_checkpoint(run_id, entity, "remaining_ids")
+        has_remaining = bool(remaining_cp and remaining_cp.get("status") == "IN_PROGRESS")
+        if has_remaining:
+            load_logger.info(
+                "Run %s cho %s vẫn còn remaining_ids chưa xử lý hết -> giữ nguyên watermark",
+                run_id,
+                entity,
+            )
+
         load_result = load_parquet_to_target(
-            conn=conn,
+            conn=active_conn,
             entity=entity,
             parquet_path=parquet_path,
             run_id=run_id,
             load_config=load_cfg,
             state_store=store,
-            synced_date=parsed_synced_date,
+            synced_date=None if has_remaining else parsed_synced_date,
             logger=load_logger,
             storage=active_storage,
         )
@@ -250,8 +273,15 @@ def run_load_task(
             "run_id": run_id,
             "records_loaded": int(load_result["records_loaded"]),
             "skipped": bool(load_result["skipped"]),
-            "synced_date": parsed_synced_date.isoformat(),
+            "synced_date": None if has_remaining else parsed_synced_date.isoformat(),
+            "watermark_updated": (not has_remaining) and (not bool(load_result["skipped"])),
         }
-    finally:
-        if owns_conn:
-            conn.close()
+
+    if conn is None:
+        return run_transaction_with_retry(
+            _execute_load,
+            retry_config=load_cfg.get("retry"),
+            logger=load_logger,
+        )
+
+    return _execute_load(conn)

@@ -4,6 +4,7 @@ import re
 
 from src.logger import get_ingestion_logger
 from src.parquet_writer import make_record, records_to_parquet_bytes
+from src.storage import is_s3_uri, parse_s3_uri
 from src.validators import (
     validate_changes_page,
     validate_detail_record,
@@ -115,6 +116,42 @@ def _load_changed_ids_object(storage, object_key, default_batch_size):
     return {int(x) for x in data}, int(default_batch_size)
 
 
+def _save_remaining_ids_object(
+    storage,
+    object_key,
+    ids_iterable,
+    batch_size,
+    window_start_date,
+    window_end_date,
+    source_run_id,
+):
+    payload = {
+        "batch_size": int(batch_size),
+        "window_start_date": window_start_date.isoformat() if window_start_date is not None else None,
+        "window_end_date": window_end_date.isoformat() if window_end_date is not None else None,
+        "source_run_id": str(source_run_id),
+        "ids": sorted({int(x) for x in ids_iterable}),
+    }
+    storage.put_json(object_key, payload)
+
+
+def _load_remaining_ids_object(storage, object_key, default_batch_size):
+    if not storage.exists(object_key):
+        return [], int(default_batch_size), None, None, None
+    data = storage.get_json(object_key)
+    if isinstance(data, dict):
+        ids = sorted({int(x) for x in (data.get("ids") or [])})
+        batch_size = int(data.get("batch_size") or default_batch_size)
+        return (
+            ids,
+            batch_size,
+            data.get("window_start_date"),
+            data.get("window_end_date"),
+            data.get("source_run_id"),
+        )
+    return sorted({int(x) for x in data}), int(default_batch_size), None, None, None
+
+
 def fetch_changed_ids(
     api_client,
     entity,
@@ -128,9 +165,12 @@ def fetch_changed_ids(
     run_prefix,
     resume_cp=None,
     logger=None,
+    window_start_date=None,
+    window_end_date=None,
 ):
     log = logger or get_ingestion_logger("extract")
     changed_ids_key = f"{run_prefix}changed_ids.json"
+    remaining_ids_key = f"{run_prefix}remaining_ids.json"
     default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
 
     if (
@@ -142,14 +182,18 @@ def fetch_changed_ids(
             storage, changed_ids_key, default_batch_size
         )
         cached = sorted(cached_ids)
+        remaining_ids, _, _, _, _ = _load_remaining_ids_object(
+            storage, remaining_ids_key, locked_batch_size
+        )
         log.info(
-            "Resume change_list đã hoàn tất cho %s: đọc lại %d IDs từ %s (batch_size=%d)",
+            "Resume change_list đã hoàn tất cho %s: đọc lại %d IDs từ %s (batch_size=%d, remaining=%d)",
             entity,
             len(cached),
             storage.build_uri(changed_ids_key),
             locked_batch_size,
+            len(remaining_ids),
         )
-        return cached, locked_batch_size
+        return cached, remaining_ids, locked_batch_size
 
     if resume_cp is not None and storage.exists(changed_ids_key):
         seen_ids, locked_batch_size = _load_changed_ids_object(
@@ -208,6 +252,8 @@ def fetch_changed_ids(
                         chunk_index=next_chunk,
                         last_successful_page=saved_page,
                         parquet_path=storage.build_uri(changed_ids_key),
+                        start_date=window_start_date,
+                        end_date=window_end_date,
                     )
 
             if reached_end:
@@ -215,8 +261,12 @@ def fetch_changed_ids(
             page += 1
 
     sorted_ids = sorted(seen_ids)
+    remaining_ids = []
     if max_ids_per_run is not None:
-        sorted_ids = sorted_ids[: int(max_ids_per_run)]
+        limit = int(max_ids_per_run)
+        if len(sorted_ids) > limit:
+            remaining_ids = sorted_ids[limit:]
+            sorted_ids = sorted_ids[:limit]
 
     _save_changed_ids_object(storage, changed_ids_key, sorted_ids, locked_batch_size)
     if state_store is not None:
@@ -228,16 +278,19 @@ def fetch_changed_ids(
             chunk_index=len(date_chunks),
             last_successful_page=0,
             parquet_path=storage.build_uri(changed_ids_key),
+            start_date=window_start_date,
+            end_date=window_end_date,
         )
 
     log.info(
-        "Hoàn tất change_list cho %s | chunks=%d | unique_ids=%d | batch_size=%d",
+        "Hoàn tất change_list cho %s | chunks=%d | unique_ids=%d | remaining_ids=%d | batch_size=%d",
         entity,
         len(date_chunks),
         len(sorted_ids),
+        len(remaining_ids),
         locked_batch_size,
     )
-    return sorted_ids, locked_batch_size
+    return sorted_ids, remaining_ids, locked_batch_size
 
 
 def _fetch_one_detail(
@@ -487,6 +540,8 @@ def _extract_full_refresh(
         "soft_deleted_count": 0,
         "window_start_date": window_end_date,
         "window_end_date": window_end_date,
+        "remaining_ids_count": 0,
+        "has_remaining_ids": False,
     }
 
 
@@ -513,45 +568,143 @@ def _extract_incremental_changes(
     checkpoint_cfg = extract_cfg.get("checkpoint") or {}
     api_cfg = extract_cfg.get("api") or {}
 
-    start_date, end_date = compute_date_window(
-        mode=mode,
-        last_synced_date=watermark_date,
-        incremental_cfg=incremental_cfg,
-        start_date_override=start_date_override,
-        end_date_override=end_date_override,
-        today_utc=run_date_utc,
-    )
-    date_chunks = split_date_chunks(
-        start_date,
-        end_date,
-        max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
-    )
-
-    logger.info(
-        "Extract %s | mode=%s | window=%s..%s | chunks=%d",
-        entity,
-        mode,
-        start_date,
-        end_date,
-        len(date_chunks),
-    )
-
     change_list_cp = (resume_cps or {}).get("change_list")
+    default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
+    max_ids_per_run = incremental_cfg.get("max_ids_per_run")
 
-    changed_ids, locked_batch_size = fetch_changed_ids(
-        api_client=api_client,
-        entity=entity,
-        changes_endpoint=entity_cfg["changes_endpoint"],
-        date_chunks=date_chunks,
-        incremental_cfg=incremental_cfg,
-        checkpoint_cfg=checkpoint_cfg,
-        state_store=state_store,
-        run_id=run_id,
-        storage=storage,
-        run_prefix=run_prefix,
-        resume_cp=change_list_cp,
-        logger=logger,
-    )
+    previous_remaining_cp = None
+    changed_ids = None
+    remaining_ids = []
+    locked_batch_size = default_batch_size
+
+    is_new_run_change_list = change_list_cp is None or change_list_cp.get("status") != "COMPLETED"
+    if (
+        is_new_run_change_list
+        and mode != "full"
+        and start_date_override is None
+        and end_date_override is None
+        and state_store is not None
+        and hasattr(state_store, "get_pending_remaining_ids_checkpoint")
+    ):
+        pending_cp = state_store.get_pending_remaining_ids_checkpoint(entity)
+        if (
+            pending_cp is not None
+            and pending_cp.get("run_id") != run_id
+            and is_s3_uri(pending_cp.get("parquet_path"))
+        ):
+            pending_bucket, pending_key = parse_s3_uri(pending_cp["parquet_path"])
+            if pending_bucket == storage.bucket and storage.exists(pending_key):
+                pending_ids, locked_batch_size, orig_start, orig_end, _ = _load_remaining_ids_object(
+                    storage, pending_key, default_batch_size
+                )
+                start_date = (
+                    parse_utc_date(pending_cp.get("start_date"))
+                    or parse_utc_date(orig_start)
+                    or parse_utc_date(run_date_utc)
+                    or utc_today()
+                )
+                end_date = (
+                    parse_utc_date(pending_cp.get("end_date"))
+                    or parse_utc_date(orig_end)
+                    or start_date
+                )
+                if max_ids_per_run is not None:
+                    limit = int(max_ids_per_run)
+                    if len(pending_ids) > limit:
+                        changed_ids = pending_ids[:limit]
+                        remaining_ids = pending_ids[limit:]
+                    else:
+                        changed_ids = pending_ids
+                else:
+                    changed_ids = pending_ids
+
+                changed_ids_key = f"{run_prefix}changed_ids.json"
+                _save_changed_ids_object(storage, changed_ids_key, changed_ids, locked_batch_size)
+                state_store.save_checkpoint(
+                    run_id=run_id,
+                    entity=entity,
+                    phase="change_list",
+                    status="COMPLETED",
+                    chunk_index=0,
+                    last_successful_page=0,
+                    parquet_path=storage.build_uri(changed_ids_key),
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                previous_remaining_cp = pending_cp
+                logger.info(
+                    "Extract %s | drain remaining_ids từ run_id=%s | window=%s..%s | selected=%d | remaining=%d",
+                    entity,
+                    pending_cp.get("run_id"),
+                    start_date,
+                    end_date,
+                    len(changed_ids),
+                    len(remaining_ids),
+                )
+
+    if changed_ids is None:
+        if (
+            change_list_cp is not None
+            and change_list_cp.get("start_date") is not None
+            and change_list_cp.get("end_date") is not None
+            and start_date_override is None
+            and end_date_override is None
+        ):
+            start_date = parse_utc_date(change_list_cp.get("start_date"))
+            end_date = parse_utc_date(change_list_cp.get("end_date"))
+        else:
+            start_date, end_date = compute_date_window(
+                mode=mode,
+                last_synced_date=watermark_date,
+                incremental_cfg=incremental_cfg,
+                start_date_override=start_date_override,
+                end_date_override=end_date_override,
+                today_utc=run_date_utc,
+            )
+
+        date_chunks = split_date_chunks(
+            start_date,
+            end_date,
+            max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
+        )
+
+        logger.info(
+            "Extract %s | mode=%s | window=%s..%s | chunks=%d",
+            entity,
+            mode,
+            start_date,
+            end_date,
+            len(date_chunks),
+        )
+
+        changed_ids, remaining_ids, locked_batch_size = fetch_changed_ids(
+            api_client=api_client,
+            entity=entity,
+            changes_endpoint=entity_cfg["changes_endpoint"],
+            date_chunks=date_chunks,
+            incremental_cfg=incremental_cfg,
+            checkpoint_cfg=checkpoint_cfg,
+            state_store=state_store,
+            run_id=run_id,
+            storage=storage,
+            run_prefix=run_prefix,
+            resume_cp=change_list_cp,
+            logger=logger,
+            window_start_date=start_date,
+            window_end_date=end_date,
+        )
+
+    remaining_ids_key = f"{run_prefix}remaining_ids.json"
+    if remaining_ids:
+        _save_remaining_ids_object(
+            storage=storage,
+            object_key=remaining_ids_key,
+            ids_iterable=remaining_ids,
+            batch_size=locked_batch_size,
+            window_start_date=start_date,
+            window_end_date=end_date,
+            source_run_id=run_id,
+        )
 
     detail_endpoint = entity_cfg["detail_endpoint"]
     append_to_response = entity_cfg.get("append_to_response")
@@ -583,6 +736,38 @@ def _extract_incremental_changes(
     run_uri = storage.build_uri(run_prefix)
 
     if state_store is not None:
+        if previous_remaining_cp is not None:
+            state_store.save_checkpoint(
+                run_id=previous_remaining_cp["run_id"],
+                entity=entity,
+                phase="remaining_ids",
+                status="COMPLETED",
+                parquet_path=previous_remaining_cp.get("parquet_path"),
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        if remaining_ids:
+            state_store.save_checkpoint(
+                run_id=run_id,
+                entity=entity,
+                phase="remaining_ids",
+                status="IN_PROGRESS",
+                parquet_path=storage.build_uri(remaining_ids_key),
+                start_date=start_date,
+                end_date=end_date,
+            )
+        elif (resume_cps or {}).get("remaining_ids", {}).get("status") == "IN_PROGRESS":
+            state_store.save_checkpoint(
+                run_id=run_id,
+                entity=entity,
+                phase="remaining_ids",
+                status="COMPLETED",
+                parquet_path=(resume_cps or {}).get("remaining_ids", {}).get("parquet_path"),
+                start_date=start_date,
+                end_date=end_date,
+            )
+
         state_store.save_checkpoint(
             run_id=run_id,
             entity=entity,
@@ -595,10 +780,11 @@ def _extract_incremental_changes(
         )
 
     logger.info(
-        "Hoàn tất extract %s | rows=%d | soft_deleted=%d | uri=%s",
+        "Hoàn tất extract %s | rows=%d | soft_deleted=%d | remaining_ids=%d | uri=%s",
         entity,
         total_count,
         soft_deleted_count,
+        len(remaining_ids),
         run_uri,
     )
     return {
@@ -607,6 +793,8 @@ def _extract_incremental_changes(
         "soft_deleted_count": soft_deleted_count,
         "window_start_date": start_date,
         "window_end_date": end_date,
+        "remaining_ids_count": len(remaining_ids),
+        "has_remaining_ids": bool(remaining_ids),
     }
 
 
