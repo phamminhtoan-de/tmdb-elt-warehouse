@@ -14,7 +14,7 @@ from src.extract.api_client import TMDBApiClient
 from src.extract.extractor import extract_entity, parse_utc_date, utc_today
 from src.load.database import get_connection, init_metadata_and_targets
 from src.load.loader import load_parquet_to_target
-from src.logger import get_extract_logger, get_load_logger
+from src.logger import get_ingestion_logger
 from src.storage import MinioStorage, is_s3_uri
 from src.store import StateStore
 from src.validators import validate_required_entities, validate_run_parquet_dataset
@@ -42,7 +42,7 @@ def init_db_task(
     validate_required_entities(config)
     load_cfg = config["load"]
     storage_cfg = (config.get("extract") or {}).get("storage") or {}
-    load_logger = get_load_logger()
+    load_logger = get_ingestion_logger("load")
 
     owns_conn = conn is None
     if owns_conn:
@@ -98,8 +98,8 @@ def run_extract_task(
     parsed_end = parse_utc_date(end_date)
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
 
-    extract_logger = get_extract_logger()
-    load_logger = get_load_logger()
+    extract_logger = get_ingestion_logger("extract")
+    load_logger = get_ingestion_logger("load")
 
     owns_conn = conn is None
     if owns_conn:
@@ -220,7 +220,7 @@ def run_load_task(
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
     validate_run_parquet_dataset(active_storage, parquet_path, allow_zero_records=allow_zero)
 
-    load_logger = get_load_logger()
+    load_logger = get_ingestion_logger("load")
     owns_conn = conn is None
     if owns_conn:
         conn = get_connection(retry_config=load_cfg.get("retry"), logger=load_logger)

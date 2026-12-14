@@ -4,7 +4,7 @@ import time
 
 import requests
 
-from src.logger import get_extract_logger
+from src.logger import get_ingestion_logger
 from src.validators import (
     ExtractValidationError,
     validate_json_object,
@@ -74,7 +74,7 @@ class TMDBApiClient:
         self.soft_delete_status = int(retry_cfg.get("soft_delete_status", 404))
 
         self.rate_limiter = RateLimiter(api_config.get("requests_per_second", 15))
-        self.logger = logger or get_extract_logger()
+        self.logger = logger or get_ingestion_logger("extract")
         self._local = threading.local()
         self._sessions = []
         self._sessions_lock = threading.Lock()

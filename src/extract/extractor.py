@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 import re
 
-from src.logger import get_extract_logger
+from src.logger import get_ingestion_logger
 from src.parquet_writer import make_record, records_to_parquet_bytes
 from src.validators import (
     validate_changes_page,
@@ -129,7 +129,7 @@ def fetch_changed_ids(
     resume_cp=None,
     logger=None,
 ):
-    log = logger or get_extract_logger()
+    log = logger or get_ingestion_logger("extract")
     changed_ids_key = f"{run_prefix}changed_ids.json"
     default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
 
@@ -625,7 +625,7 @@ def extract_entity(
     resume_cps=None,
     logger=None,
 ):
-    log = logger or get_extract_logger()
+    log = logger or get_ingestion_logger("extract")
     extract_cfg = config["extract"]
     load_cfg = config.get("load") or {}
     append_cfg = load_cfg.get("append") or load_cfg.get("upsert") or {}

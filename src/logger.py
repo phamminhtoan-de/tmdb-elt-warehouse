@@ -11,6 +11,8 @@ DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
 LOG_FORMAT = "%(asctime)s UTC | %(levelname)-8s | %(name)s | %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+INGESTION_LOGGER_NAME = "ingestion"
+INGESTION_LOG_FILENAME = "ingestion.log"
 
 
 def setup_logging(
@@ -55,28 +57,19 @@ def setup_logging(
     return logger
 
 
-def get_extract_logger(file_level=logging.DEBUG, console_level=logging.INFO):
-    return setup_logging(
-        logger_name="pipeline.extract",
-        log_filename="extract.log",
+def get_ingestion_logger(component=None, file_level=logging.DEBUG, console_level=logging.INFO):
+    parent = setup_logging(
+        logger_name=INGESTION_LOGGER_NAME,
+        log_filename=INGESTION_LOG_FILENAME,
         file_level=file_level,
         console_level=console_level,
     )
-
-
-def get_load_logger(file_level=logging.DEBUG, console_level=logging.INFO):
-    return setup_logging(
-        logger_name="pipeline.load",
-        log_filename="load.log",
-        file_level=file_level,
-        console_level=console_level,
-    )
-
-
-def get_pipeline_logger(file_level=logging.DEBUG, console_level=logging.INFO):
-    return setup_logging(
-        logger_name="pipeline.main",
-        log_filename="pipeline.log",
-        file_level=file_level,
-        console_level=console_level,
-    )
+    if component is not None and str(component).strip():
+        logger = logging.getLogger(str(component).strip())
+        logger.setLevel(min(file_level, console_level))
+        logger.propagate = False
+        if not logger.handlers:
+            for handler in parent.handlers:
+                logger.addHandler(handler)
+        return logger
+    return parent

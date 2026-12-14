@@ -12,7 +12,7 @@ from src.config.settings import (
 )
 from src.extract.api_client import TMDBApiClient
 from src.load.database import get_connection
-from src.logger import get_extract_logger, get_load_logger
+from src.logger import get_ingestion_logger
 from src.storage import MinioStorage
 from src.tasks import init_db_task, run_extract_task
 
@@ -28,8 +28,8 @@ def main():
     run_date_utc = now_utc.strftime("%Y-%m-%d")
     run_id = now_utc.strftime("extract_%Y-%m-%dT%H%M%SZ")
 
-    extract_logger = get_extract_logger()
-    load_logger = get_load_logger()
+    extract_logger = get_ingestion_logger("extract")
+    load_logger = get_ingestion_logger("load")
 
     conn = None
     api_client = None

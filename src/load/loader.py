@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
-from src.logger import get_load_logger
+from src.logger import get_ingestion_logger
 from src.parquet_writer import read_parquet_bytes
 from src.storage import parse_s3_uri
 from src.store import StateStore
@@ -96,7 +96,7 @@ def load_parquet_to_target(
     rows_override=None,
     storage=None,
 ):
-    log = logger or get_load_logger()
+    log = logger or get_ingestion_logger("load")
     target_schema = load_config["target_schema"]
     metadata_schema = load_config["metadata_schema"]
     target_table = load_config["entities"][entity]["table"]

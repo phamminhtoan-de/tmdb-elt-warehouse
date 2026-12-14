@@ -7,7 +7,6 @@ pipeline:
     - people
 
 extract:
-  default_mode: incremental
   storage:
     bucket: tmdb-raw
     compression: snappy
@@ -15,17 +14,16 @@ extract:
   api:
     timeout_seconds: 15
     max_concurrency: 5
-    requests_per_second: 15
+    requests_per_second: 15 
     retry:
       max_retries: 5
       base_delay_seconds: 1.0
       max_delay_seconds: 30.0
-      jitter: true
       retry_statuses: [429, 500, 502, 503, 504]
       no_retry_statuses: [401, 403]
       soft_delete_status: 404
   incremental:
-    lookback_days: 1
+    lookback_days: 0
     initial_backfill_days: 1
     include_adult: false
     max_pages: null
@@ -33,8 +31,6 @@ extract:
   checkpoint:
     page_flush_interval: 5
     detail_batch_size: 100
-  validation:
-    allow_zero_records: true
   entities:
     movie_genres:
       strategy: full
@@ -66,9 +62,6 @@ load:
     max_retries: 3
     base_delay_seconds: 1.0
     max_delay_seconds: 15.0
-    jitter: true
-  validation:
-    verify_post_load_counts: true
   entities:
     movie_genres:
       table: movie_genres

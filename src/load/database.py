@@ -13,7 +13,7 @@ from src.config.settings import (
     DB_USER,
     SQL_INIT_PATH,
 )
-from src.logger import get_load_logger
+from src.logger import get_ingestion_logger
 
 RETRYABLE_DB_ERRORS = (
     psycopg2.OperationalError,
@@ -35,7 +35,7 @@ def run_with_db_retry(fn, retry_config=None, logger=None):
     base_delay = float(cfg.get("base_delay_seconds", 1.0))
     max_delay = float(cfg.get("max_delay_seconds", 15.0))
     jitter = bool(cfg.get("jitter", True))
-    log = logger or get_load_logger()
+    log = logger or get_ingestion_logger("load")
 
     for attempt in range(max_retries + 1):
         try:
