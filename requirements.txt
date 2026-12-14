@@ -1,0 +1,6 @@
+requests==2.34.2
+psycopg2-binary==2.9.13
+minio==7.2.20
+pyarrow==26.0.1
+PyYAML==6.0.4
+python-dotenv==1.2.4
