@@ -37,6 +37,15 @@ class RateLimiter:
         if wait_time > 0:
             time.sleep(wait_time)
 
+    def backoff(self, wait_seconds=5.0):
+        delay = float(wait_seconds)
+        if delay <= 0:
+            return
+        with self._lock:
+            target = time.monotonic() + delay
+            if target > self._next_allowed:
+                self._next_allowed = target
+
 
 def compute_backoff_delay(attempt, base_delay, max_delay, jitter=True):
     delay = min(float(max_delay), float(base_delay) * (2 ** attempt))
@@ -149,11 +158,24 @@ class TMDBApiClient:
                     raise TMDBApiError(
                         f"TMDB trả về HTTP {status} sau {attempt} lần retry tại {endpoint}"
                     )
-                retry_after = _parse_retry_after(res.headers.get("Retry-After")) if status == 429 else None
-                if retry_after is not None:
-                    sleep_sec = retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
-                else:
-                    sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
+                if status == 429:
+                    retry_after = _parse_retry_after(res.headers.get("Retry-After"))
+                    if retry_after is not None:
+                        sleep_sec = retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
+                    else:
+                        sleep_sec = compute_backoff_delay(
+                            attempt, self.base_delay, self.max_delay, self.jitter
+                        )
+                    self.rate_limiter.backoff(sleep_sec)
+                    self.logger.warning(
+                        "HTTP 429 tại %s (lần %d/%d), tạm dừng toàn bộ thread %.2fs",
+                        endpoint,
+                        attempt + 1,
+                        self.max_retries,
+                        sleep_sec,
+                    )
+                    continue
+                sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
                 self.logger.warning(
                     "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
                     status,

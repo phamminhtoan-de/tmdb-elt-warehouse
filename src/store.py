@@ -265,6 +265,56 @@ class StateStore:
             "updated_at": row[10],
         }
 
+    def get_pending_load_checkpoints(self, entities=None):
+        entity_list = [str(e) for e in entities] if entities else []
+        if entity_list:
+            query = sql.SQL(
+                """
+                SELECT c.run_id, c.entity, c.parquet_path, c.start_date, c.end_date, c.updated_at
+                FROM {schema}.pipeline_checkpoints AS c
+                LEFT JOIN {schema}.ingestion_batches AS b
+                  ON b.batch_id = c.run_id AND b.entity = c.entity
+                WHERE c.phase = 'detail_fetch'
+                  AND c.status = 'COMPLETED'
+                  AND LEFT(c.parquet_path, 5) = 's3://'
+                  AND COALESCE(b.status, '') <> 'SUCCESS'
+                  AND c.entity = ANY(%s)
+                ORDER BY c.end_date ASC NULLS LAST, c.updated_at ASC, c.run_id ASC
+                """
+            ).format(schema=sql.Identifier(self.metadata_schema))
+            params = (entity_list,)
+        else:
+            query = sql.SQL(
+                """
+                SELECT c.run_id, c.entity, c.parquet_path, c.start_date, c.end_date, c.updated_at
+                FROM {schema}.pipeline_checkpoints AS c
+                LEFT JOIN {schema}.ingestion_batches AS b
+                  ON b.batch_id = c.run_id AND b.entity = c.entity
+                WHERE c.phase = 'detail_fetch'
+                  AND c.status = 'COMPLETED'
+                  AND LEFT(c.parquet_path, 5) = 's3://'
+                  AND COALESCE(b.status, '') <> 'SUCCESS'
+                ORDER BY c.end_date ASC NULLS LAST, c.updated_at ASC, c.run_id ASC
+                """
+            ).format(schema=sql.Identifier(self.metadata_schema))
+            params = ()
+
+        with self.conn.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
+
+        return [
+            {
+                "run_id": row[0],
+                "entity": row[1],
+                "parquet_path": row[2],
+                "start_date": row[3],
+                "end_date": row[4],
+                "updated_at": row[5],
+            }
+            for row in rows
+        ]
+
     def init_extract_batches(self, run_id, entity, batches):
         if not batches:
             return

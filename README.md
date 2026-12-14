@@ -36,9 +36,23 @@ Pipeline ELT thu thập dữ liệu từ TMDB API (`movie_genres`, `movies`, `tv
 
 ## Cách chạy
 
-- **Chạy local (Extract):**
+- **Chạy local qua CLI (`main.py`):**
   ```powershell
+  # Chạy đầy đủ Extract -> Load cho toàn bộ entity trong run_order
   python main.py
+  python main.py all
+
+  # Chỉ khởi tạo schema/bảng DB và bucket MinIO
+  python main.py init
+
+  # Chỉ chạy Extract (hỗ trợ lọc entity, mode, cửa sổ ngày)
+  python main.py extract --entity movies,tv --mode incremental --start-date 2026-12-01 --end-date 2026-12-08
+
+  # Chỉ chạy Load từ MinIO vào PostgreSQL (tự tra parquet_path từ checkpoint theo run_id)
+  python main.py load --run-id run_2026-12-14T120000Z --entity movies
+
+  # Hoặc nạp toàn bộ các bản extract cũ đã COMPLETED nhưng chưa load SUCCESS vào DB
+  python main.py load --all-pending
   ```
 - **Các task entrypoint cho Airflow / orchestrator (`src/tasks.py`):**
   - `init_db_task()`: khởi tạo schema/bảng `metadata.*`, `bronze.*` và bucket MinIO.
