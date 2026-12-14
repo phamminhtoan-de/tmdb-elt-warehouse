@@ -37,13 +37,6 @@ def validate_required_entities(config, required_entities=REQUIRED_ENTITIES):
     return list(run_order)
 
 
-def validate_http_status(status_code, allowed_statuses=(200,)):
-    if status_code not in allowed_statuses:
-        raise ExtractValidationError(
-            f"HTTP status không hợp lệ: {status_code} (cho phép: {allowed_statuses})"
-        )
-
-
 def validate_json_object(data, endpoint):
     if not isinstance(data, dict):
         raise ExtractValidationError(

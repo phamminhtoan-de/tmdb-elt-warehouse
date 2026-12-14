@@ -52,29 +52,6 @@ class StateStore:
             own_cur.execute(query, (entity, sync_date, run_id))
         self.conn.commit()
 
-    def get_batch_status(self, batch_id, entity, cur=None, for_update=False):
-        clause = "FOR UPDATE" if for_update else ""
-        query = sql.SQL(
-            f"""
-            SELECT status, records_loaded
-            FROM {{schema}}.ingestion_batches
-            WHERE batch_id = %s AND entity = %s
-            {clause}
-            """
-        ).format(schema=sql.Identifier(self.metadata_schema))
-
-        if cur is not None:
-            cur.execute(query, (batch_id, entity))
-            row = cur.fetchone()
-        else:
-            with self.conn.cursor() as own_cur:
-                own_cur.execute(query, (batch_id, entity))
-                row = own_cur.fetchone()
-
-        if not row:
-            return None
-        return {"status": row[0], "records_loaded": row[1]}
-
     def lock_batch_for_load(self, batch_id, entity, cur):
         insert_query = sql.SQL(
             """
