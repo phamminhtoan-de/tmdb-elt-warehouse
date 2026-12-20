@@ -1,0 +1,183 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: "Bảng lịch chuẩn sinh liên tục từ 1870-01-01 đến hiện tại + 10 năm."
+    columns:
+      - name: date_key
+        data_tests:
+          - unique
+          - not_null
+      - name: full_date
+        data_tests:
+          - unique
+          - not_null
+
+  - name: dim_genre
+    description: "Dimension thể loại phim (SCD Type 1)."
+    columns:
+      - name: genre_key
+        data_tests:
+          - unique
+          - not_null
+      - name: genre_id
+        data_tests:
+          - unique
+          - not_null
+      - name: genre_name
+        data_tests:
+          - not_null
+
+  - name: dim_movie
+    description: "Dimension phim (SCD Type 1, chỉ gồm các phim còn active sau khi lọc 404)."
+    columns:
+      - name: movie_key
+        data_tests:
+          - unique
+          - not_null
+      - name: movie_id
+        data_tests:
+          - unique
+          - not_null
+
+  - name: dim_tv
+    description: "Dimension chương trình truyền hình TV (SCD Type 1, chỉ gồm các TV show còn active)."
+    columns:
+      - name: tv_key
+        data_tests:
+          - unique
+          - not_null
+      - name: tv_id
+        data_tests:
+          - unique
+          - not_null
+
+  - name: dim_person
+    description: "Dimension nhân sự/diễn viên (SCD Type 1, bao gồm cả inferred member từ cast phim active)."
+    columns:
+      - name: person_key
+        data_tests:
+          - unique
+          - not_null
+      - name: person_id
+        data_tests:
+          - unique
+          - not_null
+      - name: is_inferred_member
+        data_tests:
+          - not_null
+
+  - name: bridge_movie_genre
+    description: "Bảng cầu nối nhiều-nhiều giữa dim_movie và dim_genre."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_key
+              - genre_key
+    columns:
+      - name: movie_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_movie')
+                field: movie_key
+      - name: genre_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_genre')
+                field: genre_key
+
+  - name: bridge_movie_cast
+    description: "Bảng cầu nối nhiều-nhiều giữa dim_movie và dim_person kèm cast_order, characters, role_count."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_key
+              - person_key
+    columns:
+      - name: movie_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_movie')
+                field: movie_key
+      - name: person_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_person')
+                field: person_key
+      - name: role_count
+        data_tests:
+          - not_null
+
+  - name: fct_movie_daily_snapshot
+    description: "Bảng fact snapshot hàng ngày cho phim (incremental merge/upsert theo movie_key + snapshot_date_key, kèm post-hook dọn orphan)."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_key
+              - snapshot_date_key
+    columns:
+      - name: movie_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_movie')
+                field: movie_key
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: release_date_key
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+              config:
+                where: "release_date_key is not null"
+
+  - name: fct_tv_daily_snapshot
+    description: "Bảng fact snapshot hàng ngày cho chương trình TV (incremental merge/upsert theo tv_key + snapshot_date_key, kèm post-hook dọn orphan)."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - tv_key
+              - snapshot_date_key
+    columns:
+      - name: tv_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_tv')
+                field: tv_key
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: first_air_date_key
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+              config:
+                where: "first_air_date_key is not null"
