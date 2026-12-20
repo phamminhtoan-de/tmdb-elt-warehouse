@@ -1,0 +1,96 @@
+version: 2
+
+models:
+  - name: int_movies_latest
+    description: "Bản ghi mới nhất của mỗi bộ phim đang hoạt động (dedup theo movie_id trước rồi lọc NOT is_deleted)."
+    columns:
+      - name: movie_id
+        data_tests:
+          - unique
+          - not_null
+
+  - name: int_movies_daily_dedup
+    description: "Snapshot cuối ngày (1 dòng / movie_id / snapshot_date) chỉ giữ các phim còn tồn tại trong int_movies_latest."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_id
+              - snapshot_date
+    columns:
+      - name: movie_id
+        data_tests:
+          - not_null
+      - name: snapshot_date
+        data_tests:
+          - not_null
+
+  - name: int_tv_latest
+    description: "Bản ghi mới nhất của mỗi chương trình TV đang hoạt động (dedup theo tv_id trước rồi lọc NOT is_deleted)."
+    columns:
+      - name: tv_id
+        data_tests:
+          - unique
+          - not_null
+
+  - name: int_tv_daily_dedup
+    description: "Snapshot cuối ngày (1 dòng / tv_id / snapshot_date) chỉ giữ các TV show còn tồn tại trong int_tv_latest."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - tv_id
+              - snapshot_date
+    columns:
+      - name: tv_id
+        data_tests:
+          - not_null
+      - name: snapshot_date
+        data_tests:
+          - not_null
+
+  - name: int_movie_genres_exploded
+    description: "Bung mảng JSONB genres của phim active về grain 1 dòng / (movie_id, genre_id)."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_id
+              - genre_id
+    columns:
+      - name: movie_id
+        data_tests:
+          - not_null
+      - name: genre_id
+        data_tests:
+          - not_null
+
+  - name: int_movie_cast_exploded
+    description: "Bung và gom mảng JSONB credits.cast của phim active về grain 1 dòng / (movie_id, person_id)."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - movie_id
+              - person_id
+    columns:
+      - name: movie_id
+        data_tests:
+          - not_null
+      - name: person_id
+        data_tests:
+          - not_null
+      - name: role_count
+        data_tests:
+          - not_null
+
+  - name: int_people_unified
+    description: "Hợp nhất nhân sự active từ bronze.people với inferred member lấy fallback từ cast của phim active."
+    columns:
+      - name: person_id
+        data_tests:
+          - unique
+          - not_null
+      - name: is_inferred_member
+        data_tests:
+          - not_null
