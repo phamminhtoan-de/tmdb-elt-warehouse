@@ -1,0 +1,129 @@
+version: 2
+
+models:
+  - name: mart_movie_analytics
+    description: "Nghiệp vụ #1 (Movie Analytics): Bảng OBT phim mức 1 dòng / movie_key phục vụ phân tích độ phổ biến và chỉ số tổng quan."
+    columns:
+      - name: movie_key
+        data_tests:
+          - unique
+          - not_null
+      - name: movie_id
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+
+  - name: mart_genre_analytics
+    description: "Nghiệp vụ #2 (Genre Analytics): Bảng OBT phẳng mức 1 dòng / (genre_key, movie_key) phục vụ đếm số lượng phim theo thể loại với slicer BI."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - genre_key
+              - movie_key
+    columns:
+      - name: genre_key
+        data_tests:
+          - not_null
+      - name: movie_key
+        data_tests:
+          - not_null
+
+  - name: mart_rating_analytics
+    description: "Nghiệp vụ #3 (Rating Analytics): Bảng OBT phẳng mức 1 dòng / (genre_key, movie_key) kèm điểm đánh giá mới nhất phục vụ phân tích thể loại điểm cao."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - genre_key
+              - movie_key
+    columns:
+      - name: genre_key
+        data_tests:
+          - not_null
+      - name: movie_key
+        data_tests:
+          - not_null
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+
+  - name: mart_revenue_analytics
+    description: "Nghiệp vụ #4 (Revenue Analytics): Bảng OBT phim mức 1 dòng / movie_key kèm budget, revenue, profit, ROI và cờ dữ liệu."
+    columns:
+      - name: movie_key
+        data_tests:
+          - unique
+          - not_null
+      - name: movie_id
+        data_tests:
+          - unique
+          - not_null
+      - name: has_revenue
+        data_tests:
+          - not_null
+      - name: has_budget
+        data_tests:
+          - not_null
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+
+  - name: mart_tv_analytics
+    description: "Nghiệp vụ #5 (TV Analytics): Bảng OBT TV show mức 1 dòng / tv_key kèm số mùa, số tập và trung bình tập mỗi mùa."
+    columns:
+      - name: tv_key
+        data_tests:
+          - unique
+          - not_null
+      - name: tv_id
+        data_tests:
+          - unique
+          - not_null
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
+
+  - name: mart_people_analytics
+    description: "Nghiệp vụ #6 (People Analytics): Bảng OBT phẳng mức 1 dòng / (person_key, movie_key) phục vụ phân tích diễn viên tham gia nhiều phim nhất."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - person_key
+              - movie_key
+    columns:
+      - name: person_key
+        data_tests:
+          - not_null
+      - name: movie_key
+        data_tests:
+          - not_null
+      - name: role_count
+        data_tests:
+          - not_null
+
+  - name: mart_cast_analytics
+    description: "Nghiệp vụ #7 (Cast Analytics): Bảng OBT phẳng mức 1 dòng / (person_key, movie_key) kèm vote_average/vote_count mới nhất để tìm diễn viên thường xuất hiện trong phim điểm cao."
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - person_key
+              - movie_key
+    columns:
+      - name: person_key
+        data_tests:
+          - not_null
+      - name: movie_key
+        data_tests:
+          - not_null
+      - name: role_count
+        data_tests:
+          - not_null
+      - name: snapshot_date_key
+        data_tests:
+          - not_null
