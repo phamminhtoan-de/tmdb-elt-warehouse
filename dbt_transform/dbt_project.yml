@@ -1,0 +1,30 @@
+name: 'dbt_transform'
+version: '1.0.0'
+profile: 'dbt_transform'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  dbt_transform:
+    staging:
+      +schema: silver_stg
+      +materialized: table
+    intermediate:
+      +schema: silver_int
+      +materialized: table
+    marts:
+      core:
+        +schema: gold_core
+        +materialized: table
+      analytics:
+        +schema: gold_analytics
+        +materialized: table
