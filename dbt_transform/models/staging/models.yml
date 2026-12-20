@@ -1,0 +1,84 @@
+version: 2
+
+models:
+  - name: stg_movie_genres
+    description: "Tầng staging chuẩn hóa kiểu dữ liệu từ bronze.movie_genres (append-only, giữ is_deleted)."
+    columns:
+      - name: genre_id
+        data_tests:
+          - not_null
+      - name: is_deleted
+        data_tests:
+          - not_null
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: extracted_at
+        data_tests:
+          - not_null
+      - name: loaded_at
+        data_tests:
+          - not_null
+
+  - name: stg_movies
+    description: "Tầng staging trích xuất JSONB từ bronze.movies; chuẩn hóa ngày rỗng và budget/revenue/runtime = 0 thành NULL."
+    columns:
+      - name: movie_id
+        data_tests:
+          - not_null
+      - name: snapshot_date
+        data_tests:
+          - not_null
+      - name: is_deleted
+        data_tests:
+          - not_null
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: extracted_at
+        data_tests:
+          - not_null
+      - name: loaded_at
+        data_tests:
+          - not_null
+
+  - name: stg_tv
+    description: "Tầng staging trích xuất JSONB từ bronze.tv; chuẩn hóa first_air_date rỗng thành NULL."
+    columns:
+      - name: tv_id
+        data_tests:
+          - not_null
+      - name: snapshot_date
+        data_tests:
+          - not_null
+      - name: is_deleted
+        data_tests:
+          - not_null
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: extracted_at
+        data_tests:
+          - not_null
+      - name: loaded_at
+        data_tests:
+          - not_null
+
+  - name: stg_people
+    description: "Tầng staging trích xuất JSONB từ bronze.people; chuẩn hóa birthday rỗng thành NULL."
+    columns:
+      - name: person_id
+        data_tests:
+          - not_null
+      - name: is_deleted
+        data_tests:
+          - not_null
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: extracted_at
+        data_tests:
+          - not_null
+      - name: loaded_at
+        data_tests:
+          - not_null

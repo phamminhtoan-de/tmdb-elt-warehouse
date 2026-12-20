@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: "Dữ liệu thô append-only từ TMDB API được nạp vào schema bronze."
+    schema: bronze
+    tables:
+      - name: movie_genres
+        description: "Danh mục thể loại phim từ TMDB."
+      - name: movies
+        description: "Snapshot JSONB thô của phim từ TMDB (kèm genres và credits.cast)."
+      - name: tv
+        description: "Snapshot JSONB thô của chương trình truyền hình (TV) từ TMDB."
+      - name: people
+        description: "Snapshot JSONB thô của nhân sự/diễn viên từ TMDB."
