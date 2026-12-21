@@ -1,27 +1,54 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import gzip
+import json
+import math
+import sqlite3
+from time import monotonic
+from typing import Any
 
+import requests
+
+from src.common.minio_client import parse_s3_uri
 from src.extract.minio_writer import (
+    PartWriteSpec,
     load_changed_ids_object,
-    load_remaining_ids_object,
     mark_extract_batch_failed,
+    reuse_completed_part,
     run_batched_fetch_minio,
     run_prefix,
     save_changed_ids_object,
-    save_remaining_ids_object,
     upload_verified_part,
+    write_detail_part,
     write_success_manifest,
 )
-from src.logger import get_ingestion_logger
+from src.logger import get_ingestion_logger, log_event
 from src.common.parquet import make_record
-from src.common.minio_client import is_s3_uri, parse_s3_uri
 from src.common.validators import (
     ExtractValidationError,
+    read_and_validate_manifest,
     validate_changes_page,
-    validate_detail_record,
     validate_genres_response,
+    validate_json_object,
 )
 
 TMDB_MAX_CHANGES_WINDOW_DAYS = 14
+EXPORT_NAMES = {"movies": "movie", "tv": "tv_series", "people": "person"}
+
+
+@dataclass(frozen=True)
+class _ExtractContext:
+    entity: str
+    run_id: str
+    prefix: str
+    storage: Any
+    store: Any
+    api_client: Any
+    compression: str
+    soft_delete_on_404: bool
+    logger: Any
 
 
 def utc_today():
@@ -98,13 +125,6 @@ def split_date_chunks(start_date, end_date, max_chunk_days=TMDB_MAX_CHANGES_WIND
     return chunks
 
 
-def split_ids_by_limit(ids, max_ids_per_run):
-    if max_ids_per_run is None:
-        return ids, []
-    limit = int(max_ids_per_run)
-    return ids[:limit], ids[limit:]
-
-
 def extract_page_ids(data, include_adult):
     valid_ids = []
     for item in data.get("results") or []:
@@ -123,7 +143,6 @@ def restore_change_list_state(
     resume_cp,
     storage,
     changed_ids_key,
-    remaining_ids_key,
     default_batch_size,
     entity,
     log,
@@ -131,141 +150,162 @@ def restore_change_list_state(
     if resume_cp is None:
         return set(), default_batch_size, None
 
-    seen_ids, locked_batch_size, remaining_count = load_changed_ids_object(
+    seen_ids, locked_batch_size = load_changed_ids_object(
         storage, changed_ids_key, default_batch_size
     )
-    if resume_cp.get("status") != "COMPLETED" and not remaining_count:
+    if resume_cp.get("status") != "COMPLETED":
         return seen_ids, locked_batch_size, None
 
     cached = sorted(seen_ids)
-    remaining_ids, _, _, _, _ = load_remaining_ids_object(
-        storage, remaining_ids_key, locked_batch_size
-    )
-    if remaining_count is not None and len(remaining_ids) != remaining_count:
-        raise ExtractValidationError(f"Thiếu ID tại {remaining_ids_key}")
-    if resume_cp.get("status") != "COMPLETED":
-        seen_ids.update(remaining_ids)
-        return seen_ids, locked_batch_size, None
+    log_event(log, "RESUMED", entity=entity, run_id=resume_cp.get("run_id"), mode="incremental",
+              phase="change_list", cached_ids=len(cached))
+    return seen_ids, locked_batch_size, (cached, locked_batch_size)
 
-    log.info("Tiếp tục %s với %d ID đã lưu và %d ID còn lại", entity, len(cached), len(remaining_ids))
-    return seen_ids, locked_batch_size, (cached, remaining_ids, locked_batch_size)
+
+def _flush_change_list_checkpoint(
+    storage,
+    state_store,
+    changed_ids_key,
+    seen_ids,
+    locked_batch_size,
+    run_id,
+    entity,
+    chunk_idx,
+    page,
+    reached_end,
+    window_start_date,
+    window_end_date,
+):
+    save_changed_ids_object(storage, changed_ids_key, seen_ids, locked_batch_size)
+    if state_store is None:
+        return
+    next_chunk = chunk_idx + 1 if reached_end else chunk_idx
+    saved_page = 0 if reached_end else page
+    state_store.save_checkpoint(
+        run_id=run_id,
+        entity=entity,
+        phase="change_list",
+        status="IN_PROGRESS",
+        chunk_index=next_chunk,
+        last_successful_page=saved_page,
+        parquet_path=storage.build_uri(changed_ids_key),
+        start_date=window_start_date,
+        end_date=window_end_date,
+    )
+
+
+def _fetch_chunk_pages(
+    ctx,
+    changes_endpoint,
+    chunk_idx,
+    chunk_start,
+    chunk_end,
+    start_page,
+    include_adult,
+    flush_interval,
+    seen_ids,
+    locked_batch_size,
+    changed_ids_key,
+    window_start_date,
+    window_end_date,
+):
+    page = start_page
+    while True:
+        params = {
+            "start_date": chunk_start.strftime("%Y-%m-%d"),
+            "end_date": chunk_end.strftime("%Y-%m-%d"),
+            "page": page,
+        }
+        resp = ctx.api_client.get_json(changes_endpoint, params=params, allow_404_soft_delete=False)
+        data = validate_changes_page(resp["data"], changes_endpoint)
+        seen_ids.update(extract_page_ids(data, include_adult))
+
+        total_pages = int(data.get("total_pages") or 1)
+        reached_end = page >= total_pages
+
+        if page % flush_interval == 0 or reached_end:
+            _flush_change_list_checkpoint(
+                storage=ctx.storage,
+                state_store=ctx.store,
+                changed_ids_key=changed_ids_key,
+                seen_ids=seen_ids,
+                locked_batch_size=locked_batch_size,
+                run_id=ctx.run_id,
+                entity=ctx.entity,
+                chunk_idx=chunk_idx,
+                page=page,
+                reached_end=reached_end,
+                window_start_date=window_start_date,
+                window_end_date=window_end_date,
+            )
+
+        if reached_end:
+            return
+        page += 1
 
 
 def fetch_changed_ids(
-    api_client,
-    entity,
+    ctx,
     changes_endpoint,
     date_chunks,
     incremental_cfg,
     checkpoint_cfg,
-    state_store,
-    run_id,
-    storage,
-    run_prefix,
     resume_cp=None,
-    logger=None,
     window_start_date=None,
     window_end_date=None,
 ):
-    log = logger or get_ingestion_logger("extract")
-    changed_ids_key = f"{run_prefix}changed_ids.json"
-    remaining_ids_key = f"{run_prefix}remaining_ids.json"
+    changed_ids_key = f"{ctx.prefix}changed_ids.json"
     default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
 
     seen_ids, locked_batch_size, completed_result = restore_change_list_state(
         resume_cp=resume_cp,
-        storage=storage,
+        storage=ctx.storage,
         changed_ids_key=changed_ids_key,
-        remaining_ids_key=remaining_ids_key,
         default_batch_size=default_batch_size,
-        entity=entity,
-        log=log,
+        entity=ctx.entity,
+        log=ctx.logger,
     )
     if completed_result is not None:
         return completed_result
 
     start_chunk = int(resume_cp.get("chunk_index", 0)) if resume_cp is not None else 0
     resume_page = int(resume_cp.get("last_successful_page", 0)) + 1 if resume_cp is not None else 1
-
     include_adult = bool(incremental_cfg.get("include_adult", False))
-    max_pages = incremental_cfg.get("max_pages")
-    pages_fetched = 0
-    max_ids_per_run = incremental_cfg.get("max_ids_per_run")
     flush_interval = int(checkpoint_cfg.get("page_flush_interval", 5))
 
     for chunk_idx in range(start_chunk, len(date_chunks)):
         chunk_start, chunk_end = date_chunks[chunk_idx]
-        page = resume_page if chunk_idx == start_chunk else 1
-
-        while True:
-            params = {
-                "start_date": chunk_start.strftime("%Y-%m-%d"),
-                "end_date": chunk_end.strftime("%Y-%m-%d"),
-                "page": page,
-            }
-            resp = api_client.get_json(changes_endpoint, params=params, allow_404_soft_delete=False)
-            data = validate_changes_page(resp["data"], changes_endpoint)
-            seen_ids.update(extract_page_ids(data, include_adult))
-
-            total_pages = int(data.get("total_pages") or 1)
-            reached_end = page >= total_pages
-            pages_fetched += 1
-            limit_reached = max_pages is not None and pages_fetched >= max_pages
-
-            if page % flush_interval == 0 or reached_end or limit_reached:
-                save_changed_ids_object(storage, changed_ids_key, seen_ids, locked_batch_size)
-                if state_store is not None:
-                    next_chunk = chunk_idx + 1 if reached_end else chunk_idx
-                    saved_page = 0 if reached_end else page
-                    state_store.save_checkpoint(
-                        run_id=run_id,
-                        entity=entity,
-                        phase="change_list",
-                        status="IN_PROGRESS",
-                        chunk_index=next_chunk,
-                        last_successful_page=saved_page,
-                        parquet_path=storage.build_uri(changed_ids_key),
-                        start_date=window_start_date,
-                        end_date=window_end_date,
-                    )
-
-            if limit_reached and (not reached_end or chunk_idx + 1 < len(date_chunks)):
-                raise ExtractValidationError(
-                    f"Đã đạt max_pages={max_pages} khi còn dữ liệu. Chạy tiếp với --run-id {run_id}."
-                )
-            if reached_end:
-                break
-            page += 1
-
-    sorted_ids, remaining_ids = split_ids_by_limit(sorted(seen_ids), max_ids_per_run)
-
-    if remaining_ids:
-        save_remaining_ids_object(
-            storage, remaining_ids_key, remaining_ids, locked_batch_size, window_start_date, window_end_date, run_id
+        start_page = resume_page if chunk_idx == start_chunk else 1
+        _fetch_chunk_pages(
+            ctx, changes_endpoint, chunk_idx, chunk_start, chunk_end, start_page,
+            include_adult, flush_interval, seen_ids, locked_batch_size,
+            changed_ids_key, window_start_date, window_end_date,
         )
-    save_changed_ids_object(storage, changed_ids_key, sorted_ids, locked_batch_size, len(remaining_ids))
-    if state_store is not None:
-        state_store.save_checkpoint(
-            run_id=run_id,
-            entity=entity,
+
+    sorted_ids = sorted(seen_ids)
+    save_changed_ids_object(ctx.storage, changed_ids_key, sorted_ids, locked_batch_size)
+    if ctx.store is not None:
+        ctx.store.save_checkpoint(
+            run_id=ctx.run_id,
+            entity=ctx.entity,
             phase="change_list",
             status="COMPLETED",
             chunk_index=len(date_chunks),
             last_successful_page=0,
-            parquet_path=storage.build_uri(changed_ids_key),
+            parquet_path=ctx.storage.build_uri(changed_ids_key),
             start_date=window_start_date,
             end_date=window_end_date,
         )
 
-    log.info(
-        "Hoàn tất change_list cho %s | chunks=%d | unique_ids=%d | remaining_ids=%d | batch_size=%d",
-        entity,
+    ctx.logger.info(
+        "entity=%s | run_id=%s | mode=incremental | status=RUNNING | phase=change_list | "
+        "chunks=%d | unique_ids=%d | batch_size=%d",
+        ctx.entity, ctx.run_id,
         len(date_chunks),
         len(sorted_ids),
-        len(remaining_ids),
         locked_batch_size,
     )
-    return sorted_ids, remaining_ids, locked_batch_size
+    return sorted_ids, locked_batch_size
 
 
 def fetch_one_detail(
@@ -280,38 +320,23 @@ def fetch_one_detail(
     resp = api_client.get_json(endpoint, params=params, allow_404_soft_delete=True)
     if resp["not_found"]:
         return item_id, None, True
-    data = validate_detail_record(
-        resp["data"],
-        entity=entity,
-        endpoint=endpoint,
-    )
+    data = validate_json_object(resp["data"], endpoint)
     return item_id, data, False
 
 
-def extract_full_refresh(
-    entity,
-    entity_cfg,
-    run_id,
-    storage,
-    run_prefix,
-    compression,
-    api_client,
-    state_store,
-    window_end_date,
-    logger,
-):
+def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
     endpoint = entity_cfg["endpoint"]
     response_key = entity_cfg.get("response_key", "genres")
-    resp = api_client.get_json(endpoint, allow_404_soft_delete=False)
+    resp = ctx.api_client.get_json(endpoint, allow_404_soft_delete=False)
     items = validate_genres_response(resp["data"], response_key, endpoint)
-    records = [make_record(item.get("id"), item, run_id, is_deleted=False) for item in items]
+    records = [make_record(item.get("id"), item, ctx.run_id, is_deleted=False) for item in items]
 
-    object_key = f"{run_prefix}part-00001.parquet"
-    if state_store is not None:
-        state_store.init_extract_batches(run_id, entity, [(1, object_key)])
+    object_key = f"{ctx.prefix}part-00001.parquet"
+    if ctx.store is not None:
+        ctx.store.init_extract_batches(ctx.run_id, ctx.entity, [(1, object_key)])
 
     try:
-        count = upload_verified_part(storage, object_key, records, compression)
+        count = upload_verified_part(ctx.storage, object_key, records, ctx.compression)
         manifest_parts = [
             {
                 "batch_index": 1,
@@ -320,22 +345,22 @@ def extract_full_refresh(
                 "soft_deleted_count": 0,
             }
         ]
-        write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts)
+        write_success_manifest(ctx.storage, ctx.prefix, ctx.run_id, ctx.entity, manifest_parts, full=full)
 
-        run_uri = storage.build_uri(run_prefix)
-        if state_store is not None:
-            state_store.upsert_extract_batch_status(
-                run_id=run_id,
-                entity=entity,
+        run_uri = ctx.storage.build_uri(ctx.prefix)
+        if ctx.store is not None:
+            ctx.store.upsert_extract_batch_status(
+                run_id=ctx.run_id,
+                entity=ctx.entity,
                 batch_index=1,
                 object_key=object_key,
                 status="SUCCESS",
                 record_count=count,
                 soft_deleted_count=0,
             )
-            state_store.save_checkpoint(
-                run_id=run_id,
-                entity=entity,
+            ctx.store.save_checkpoint(
+                run_id=ctx.run_id,
+                entity=ctx.entity,
                 phase="detail_fetch",
                 status="COMPLETED",
                 parquet_path=run_uri,
@@ -343,74 +368,18 @@ def extract_full_refresh(
                 end_date=window_end_date,
             )
     except Exception:
-        mark_extract_batch_failed(state_store, run_id, entity, 1, object_key)
+        mark_extract_batch_failed(ctx.store, ctx.run_id, ctx.entity, 1, object_key)
         raise
 
-    logger.info("Hoàn tất full_refresh %s | rows=%d | uri=%s", entity, count, run_uri)
+    log_event(ctx.logger, "COMPLETED", entity=ctx.entity, run_id=ctx.run_id,
+              mode="full" if full else "incremental", phase="full_refresh", rows=count, uri=run_uri)
     return {
         "parquet_path": run_uri,
         "record_count": count,
         "soft_deleted_count": 0,
         "window_start_date": window_end_date,
         "window_end_date": window_end_date,
-        "remaining_ids_count": 0,
-        "has_remaining_ids": False,
     }
-
-
-def prepare_pending_ids(
-    pending_cp, storage, run_prefix, default_batch_size, max_ids_per_run,
-    state_store, entity, run_id, run_date_utc, logger,
-):
-    remaining_ids_key = f"{run_prefix}remaining_ids.json"
-    pending_bucket, pending_key = parse_s3_uri(pending_cp["parquet_path"])
-    if pending_bucket != storage.bucket or not storage.exists(pending_key):
-        raise ExtractValidationError(f"Không đọc được danh sách ID còn lại tại {pending_key}")
-    pending_ids, locked_batch_size, orig_start, orig_end, _ = load_remaining_ids_object(
-        storage, pending_key, default_batch_size
-    )
-    start_date = (
-        parse_utc_date(pending_cp.get("start_date"))
-        or parse_utc_date(orig_start)
-        or parse_utc_date(run_date_utc)
-        or utc_today()
-    )
-    end_date = (
-        parse_utc_date(pending_cp.get("end_date"))
-        or parse_utc_date(orig_end)
-        or start_date
-    )
-    if not pending_ids:
-        raise ExtractValidationError(f"Danh sách ID còn lại rỗng tại {pending_key}")
-    changed_ids, remaining_ids = split_ids_by_limit(pending_ids, max_ids_per_run)
-
-    changed_ids_key = f"{run_prefix}changed_ids.json"
-    if remaining_ids:
-        save_remaining_ids_object(
-            storage, remaining_ids_key, remaining_ids, locked_batch_size, start_date, end_date, run_id
-        )
-    save_changed_ids_object(storage, changed_ids_key, changed_ids, locked_batch_size, len(remaining_ids))
-    state_store.save_checkpoint(
-        run_id=run_id,
-        entity=entity,
-        phase="change_list",
-        status="COMPLETED",
-        chunk_index=0,
-        last_successful_page=0,
-        parquet_path=storage.build_uri(changed_ids_key),
-        start_date=start_date,
-        end_date=end_date,
-    )
-    logger.info(
-        "Extract %s | drain remaining_ids từ run_id=%s | window=%s..%s | selected=%d | remaining=%d",
-        entity,
-        pending_cp.get("run_id"),
-        start_date,
-        end_date,
-        len(changed_ids),
-        len(remaining_ids),
-    )
-    return changed_ids, remaining_ids, locked_batch_size, start_date, end_date
 
 
 def resolve_change_window(change_list_cp, mode, watermark_date, incremental_cfg,
@@ -436,165 +405,52 @@ def resolve_change_window(change_list_cp, mode, watermark_date, incremental_cfg,
     return start_date, end_date
 
 
-def finish_incremental_checkpoints(
-    state_store, previous_remaining_cp, resume_cps, entity, run_id, start_date,
-    end_date, changed_ids, remaining_ids, remaining_uri, run_uri,
-):
-    if previous_remaining_cp is not None:
-        state_store.save_checkpoint(
-            run_id=previous_remaining_cp["run_id"],
-            entity=entity,
-            phase="remaining_ids",
-            status="COMPLETED",
-            parquet_path=previous_remaining_cp.get("parquet_path"),
-            start_date=start_date,
-            end_date=end_date,
-        )
-
-    if remaining_ids:
-        state_store.save_checkpoint(
-            run_id=run_id,
-            entity=entity,
-            phase="remaining_ids",
-            status="IN_PROGRESS",
-            parquet_path=remaining_uri,
-            start_date=start_date,
-            end_date=end_date,
-        )
-    elif (resume_cps or {}).get("remaining_ids", {}).get("status") == "IN_PROGRESS":
-        state_store.save_checkpoint(
-            run_id=run_id,
-            entity=entity,
-            phase="remaining_ids",
-            status="COMPLETED",
-            parquet_path=(resume_cps or {}).get("remaining_ids", {}).get("parquet_path"),
-            start_date=start_date,
-            end_date=end_date,
-        )
-
-    state_store.save_checkpoint(
-        run_id=run_id,
-        entity=entity,
-        phase="detail_fetch",
-        status="COMPLETED",
-        last_processed_id=max(changed_ids) if changed_ids else None,
-        parquet_path=run_uri,
-        start_date=start_date,
-        end_date=end_date,
-    )
-
-
-def find_drainable_pending_cp(
-    state_store,
-    entity,
-    run_id,
-    change_list_cp,
-    mode,
-    start_date_override,
-    end_date_override,
-):
-    if (
-        change_list_cp is not None
-        or mode == "full"
-        or start_date_override is not None
-        or end_date_override is not None
-        or state_store is None
-        or not hasattr(state_store, "get_pending_remaining_ids_checkpoint")
-    ):
-        return None
-    pending_cp = state_store.get_pending_remaining_ids_checkpoint(entity)
-    if (
-        pending_cp is not None
-        and pending_cp.get("run_id") != run_id
-        and is_s3_uri(pending_cp.get("parquet_path"))
-    ):
-        return pending_cp
-    return None
-
-
 def extract_incremental_changes(
-    entity,
+    ctx,
     entity_cfg,
     extract_cfg,
-    soft_delete_on_404,
-    run_id,
     run_date_utc,
-    storage,
-    run_prefix,
-    compression,
-    api_client,
-    state_store,
     watermark_date,
     mode,
     start_date_override,
     end_date_override,
     resume_cps,
-    logger,
 ):
     incremental_cfg = extract_cfg.get("incremental") or {}
     checkpoint_cfg = extract_cfg.get("checkpoint") or {}
     api_cfg = extract_cfg.get("api") or {}
 
     change_list_cp = (resume_cps or {}).get("change_list")
-    default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
-    max_ids_per_run = incremental_cfg.get("max_ids_per_run")
-
-    remaining_ids_key = f"{run_prefix}remaining_ids.json"
-    previous_remaining_cp = find_drainable_pending_cp(
-        state_store=state_store,
-        entity=entity,
-        run_id=run_id,
-        change_list_cp=change_list_cp,
-        mode=mode,
-        start_date_override=start_date_override,
-        end_date_override=end_date_override,
+    start_date, end_date = resolve_change_window(
+        change_list_cp, mode, watermark_date, incremental_cfg,
+        start_date_override, end_date_override, run_date_utc,
     )
-    changed_ids = None
-    remaining_ids = []
-    locked_batch_size = default_batch_size
+    date_chunks = split_date_chunks(
+        start_date,
+        end_date,
+        max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
+    )
 
-    if previous_remaining_cp is not None:
-        changed_ids, remaining_ids, locked_batch_size, start_date, end_date = prepare_pending_ids(
-            previous_remaining_cp, storage, run_prefix, default_batch_size, max_ids_per_run,
-            state_store, entity, run_id, run_date_utc, logger,
-        )
+    ctx.logger.info(
+        "entity=%s | run_id=%s | mode=%s | status=%s | window=%s..%s | chunks=%d",
+        ctx.entity, ctx.run_id,
+        mode,
+        "RESUMED" if change_list_cp else "STARTED",
+        start_date,
+        end_date,
+        len(date_chunks),
+    )
 
-    if changed_ids is None:
-        start_date, end_date = resolve_change_window(
-            change_list_cp, mode, watermark_date, incremental_cfg,
-            start_date_override, end_date_override, run_date_utc,
-        )
-        date_chunks = split_date_chunks(
-            start_date,
-            end_date,
-            max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
-        )
-
-        logger.info(
-            "Extract %s | mode=%s | window=%s..%s | chunks=%d",
-            entity,
-            mode,
-            start_date,
-            end_date,
-            len(date_chunks),
-        )
-
-        changed_ids, remaining_ids, locked_batch_size = fetch_changed_ids(
-            api_client=api_client,
-            entity=entity,
-            changes_endpoint=entity_cfg["changes_endpoint"],
-            date_chunks=date_chunks,
-            incremental_cfg=incremental_cfg,
-            checkpoint_cfg=checkpoint_cfg,
-            state_store=state_store,
-            run_id=run_id,
-            storage=storage,
-            run_prefix=run_prefix,
-            resume_cp=change_list_cp,
-            logger=logger,
-            window_start_date=start_date,
-            window_end_date=end_date,
-        )
+    changed_ids, locked_batch_size = fetch_changed_ids(
+        ctx=ctx,
+        changes_endpoint=entity_cfg["changes_endpoint"],
+        date_chunks=date_chunks,
+        incremental_cfg=incremental_cfg,
+        checkpoint_cfg=checkpoint_cfg,
+        resume_cp=change_list_cp,
+        window_start_date=start_date,
+        window_end_date=end_date,
+    )
 
     detail_endpoint = entity_cfg["detail_endpoint"]
     append_to_response = entity_cfg.get("append_to_response")
@@ -602,52 +458,324 @@ def extract_incremental_changes(
     manifest_parts = run_batched_fetch_minio(
         items=changed_ids,
         fetch_fn=lambda item_id: fetch_one_detail(
-            api_client,
-            entity,
+            ctx.api_client,
+            ctx.entity,
             detail_endpoint,
             item_id,
             append_to_response,
         ),
         batch_size=locked_batch_size,
         max_concurrency=int(api_cfg.get("max_concurrency", 5)),
-        storage=storage,
-        run_prefix=run_prefix,
-        compression=compression,
-        state_store=state_store,
-        run_id=run_id,
-        entity=entity,
-        soft_delete_on_404=soft_delete_on_404,
-        logger=logger,
+        storage=ctx.storage,
+        run_prefix=ctx.prefix,
+        compression=ctx.compression,
+        state_store=ctx.store,
+        run_id=ctx.run_id,
+        entity=ctx.entity,
+        soft_delete_on_404=ctx.soft_delete_on_404,
+        logger=ctx.logger,
     )
 
     total_count, soft_deleted_count = write_success_manifest(
-        storage, run_prefix, run_id, entity, manifest_parts
+        ctx.storage, ctx.prefix, ctx.run_id, ctx.entity, manifest_parts
     )
-    run_uri = storage.build_uri(run_prefix)
+    run_uri = ctx.storage.build_uri(ctx.prefix)
 
-    if state_store is not None:
-        finish_incremental_checkpoints(
-            state_store, previous_remaining_cp, resume_cps, entity, run_id, start_date,
-            end_date, changed_ids, remaining_ids, storage.build_uri(remaining_ids_key), run_uri,
+    if ctx.store is not None:
+        ctx.store.save_checkpoint(
+            run_id=ctx.run_id,
+            entity=ctx.entity,
+            phase="detail_fetch",
+            status="COMPLETED",
+            last_processed_id=max(changed_ids) if changed_ids else None,
+            parquet_path=run_uri,
+            start_date=start_date,
+            end_date=end_date,
         )
 
-    logger.info(
-        "Hoàn tất extract %s | rows=%d | soft_deleted=%d | remaining_ids=%d | uri=%s",
-        entity,
-        total_count,
-        soft_deleted_count,
-        len(remaining_ids),
-        run_uri,
-    )
+    log_event(ctx.logger, "COMPLETED",
+              entity=ctx.entity, run_id=ctx.run_id, mode=mode, rows=total_count,
+              soft_deleted=soft_deleted_count, uri=run_uri)
     return {
         "parquet_path": run_uri,
         "record_count": total_count,
         "soft_deleted_count": soft_deleted_count,
         "window_start_date": start_date,
         "window_end_date": end_date,
-        "remaining_ids_count": len(remaining_ids),
-        "has_remaining_ids": bool(remaining_ids),
     }
+
+
+def export_rows(entity, day, timeout):
+    name = EXPORT_NAMES[entity]
+    url = f"https://files.tmdb.org/p/exports/{name}_ids_{day:%m_%d_%Y}.json.gz"
+    with requests.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        with gzip.GzipFile(fileobj=response.raw) as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row.get("adult") is True:
+                    continue
+                item_id = int(row["id"])
+                score = float(row.get("popularity") or 0)
+                if item_id <= 0 or not math.isfinite(score):
+                    raise ExtractValidationError(f"Invalid export row for {entity}")
+                yield item_id, score
+
+
+def freeze_ids(storage, prefix, entity, day, cfg, should_stop):
+    size = int(cfg.get("checkpoint", {}).get("detail_batch_size", 100))
+    page_size = size * 100
+    with closing(sqlite3.connect("")) as db:
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("CREATE TABLE ids (id INTEGER PRIMARY KEY, score REAL)")
+        for attempt in range(2):
+            try:
+                for i, row in enumerate(export_rows(entity, day, cfg.get("api", {}).get("timeout_seconds", 15))):
+                    if i % 10000 == 0 and should_stop():
+                        return None
+                    db.execute("INSERT INTO ids VALUES (?,?) ON CONFLICT(id) DO UPDATE "
+                               "SET score=max(score,excluded.score)", row)
+                break
+            except requests.HTTPError as exc:
+                if attempt or exc.response is None or exc.response.status_code != 404:
+                    raise
+                day -= timedelta(days=1)
+        rows = db.execute("SELECT id FROM ids ORDER BY score DESC, id")
+        total = 0
+        while page := rows.fetchmany(page_size):
+            if should_stop():
+                return None
+            storage.put_json(f"{prefix}ids-{total // page_size:06d}.json", [r[0] for r in page])
+            total += len(page)
+        if not total:
+            raise ExtractValidationError(f"Empty ID export for {entity}")
+        index = {"entity": entity, "date": day.isoformat(), "total": total,
+                 "batch_size": size, "page_size": page_size}
+        storage.put_json(prefix + "full_ids.json", index)
+        return index
+
+
+def read_index(storage, uri, entity):
+    bucket, key = parse_s3_uri(uri)
+    if bucket != storage.bucket or not key.startswith(entity + "/run_id=") or not key.endswith("/full_ids.json"):
+        raise ExtractValidationError(f"Invalid full checkpoint: {uri}")
+    index = storage.get_json(key)
+    if (index["entity"] != entity or index["total"] <= 0 or index["batch_size"] <= 0
+            or index["page_size"] <= 0 or index["page_size"] % index["batch_size"]):
+        raise ExtractValidationError(f"Invalid full index: {uri}")
+    return index, key.rsplit("/", 1)[0] + "/"
+
+
+def _log_full_progress(logger, started, entity, run_id, status, done=None, total=None, **details):
+    if total:
+        details.update(progress=f"{done}/{total}", percent=f"{100 * done / total:.2f}%")
+    log_event(logger, status, entity=entity, run_id=run_id, mode="full",
+              elapsed_s=f"{monotonic() - started:.2f}", **details)
+
+
+@dataclass(frozen=True)
+class _FullSession:
+    entity: str
+    run_id: str
+    prefix: str
+    uri: str
+    page_prefix: str
+    index_uri: str
+    index: dict
+    start: int
+    current: Any
+    day: date
+    started: float
+    store: Any
+    storage: Any
+    logger: Any
+
+    def log(self, status, done=None, total=None, **details):
+        _log_full_progress(
+            self.logger, self.started, self.entity, self.run_id, status,
+            done=done, total=total, **details,
+        )
+
+    def save_checkpoint(self, status, offset):
+        self.store.save_checkpoint(
+            self.run_id, self.entity, "full_ids", status, chunk_index=offset,
+            parquet_path=self.index_uri, start_date=self.day, end_date=self.day,
+        )
+
+    def build_result(self, done, **extra):
+        total = self.index["total"]
+        data = dict(
+            run_id=self.run_id,
+            parquet_path=self.uri,
+            window_start_date=self.day.isoformat(),
+            window_end_date=self.day.isoformat(),
+            remaining_ids_count=total - done,
+            has_remaining_ids=done < total,
+            record_count=0,
+            soft_deleted_count=0,
+            load_ids=self.store.pending_full_runs(self.entity, self.index_uri),
+        ) | extra
+        status = "STOPPED" if done < total else "COMPLETED"
+        if data.get("deferred"):
+            status = "DEFERRED"
+        self.log(status, done, total, remaining_ids=total - done)
+        return data
+
+
+def _resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started):
+    latest = store.latest_full(entity)
+    current = store.get_checkpoint(run_id, entity, "full_ids")
+    if current and latest["run_id"] != run_id:
+        raise ValueError("Run ID cũ, hãy dùng run_id mới để tiếp tục full")
+    if not force and latest and latest["status"] == "IN_PROGRESS":
+        current = latest
+        run_id = current["run_id"]
+
+    prefix = run_prefix(entity, run_id)
+    uri = storage.build_uri(prefix)
+    if not current and storage.exists(prefix + "_SUCCESS"):
+        raise ValueError(f"Run ID đã tồn tại trên MinIO: {run_id}. Hãy chọn run_id mới.")
+
+    if current or (latest and not force):
+        previous = current or latest
+        index_uri = previous["parquet_path"]
+        index, page_prefix = read_index(storage, index_uri, entity)
+        start = previous["chunk_index"]
+    else:
+        if should_stop():
+            _log_full_progress(logger, started, entity, run_id, "STOPPED")
+            return None, {"run_id": run_id, "load_ids": [], "stopped": True}
+        page_prefix = prefix
+        _log_full_progress(logger, started, entity, run_id, "STARTED", phase="index")
+        index = freeze_ids(storage, prefix, entity, run_date, cfg, should_stop)
+        if index is None:
+            _log_full_progress(logger, started, entity, run_id, "STOPPED", phase="index")
+            return None, {"run_id": run_id, "load_ids": [], "stopped": True}
+        index_uri = storage.build_uri(prefix + "full_ids.json")
+        start = 0
+
+    session = _FullSession(
+        entity=entity,
+        run_id=run_id,
+        prefix=prefix,
+        uri=uri,
+        page_prefix=page_prefix,
+        index_uri=index_uri,
+        index=index,
+        start=start,
+        current=current,
+        day=date.fromisoformat(index["date"]),
+        started=started,
+        store=store,
+        storage=storage,
+        logger=logger,
+    )
+    return session, None
+
+
+def _fetch_full_batches(session, existing, part_spec, should_stop, should_yield):
+    total = session.index["total"]
+    size = session.index["batch_size"]
+    page_size = session.index["page_size"]
+
+    parts = []
+    pos = session.start
+    page_number, page = None, None
+    resuming = bool(session.current or session.start or existing)
+    while pos < total:
+        number = len(parts) + 1
+        key = f"{session.prefix}part-{number:05d}.parquet"
+        reused = reuse_completed_part(existing.get(number), number, key, strict_key=True)
+        if reused is not None:
+            parts.append(reused)
+            pos = min(total, pos + size)
+            continue
+        if resuming:
+            session.log("RESUMED", pos, total)
+            resuming = False
+        if should_stop():
+            break
+        if should_yield():
+            return True, pos, parts
+        if page_number != pos // page_size:
+            page_number = pos // page_size
+            page = session.storage.get_json(f"{session.page_prefix}ids-{page_number:06d}.json")
+            if len(page) != min(page_size, total - page_number * page_size):
+                raise ExtractValidationError(f"Incomplete ID page {page_number}")
+        offset = pos % page_size
+        ids = page[offset:offset + size]
+        parts.append(write_detail_part(part_spec, ids, number, key))
+        pos += len(ids)
+        session.log("RUNNING", pos, total, batch=number)
+    return False, pos, parts
+
+
+def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn, logger,
+                     *, pool, force=False, should_stop=lambda: False, should_yield=lambda: False):
+    started = monotonic()
+    cfg = config["extract"]
+    session, stopped_result = _resolve_full_session(
+        entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started
+    )
+    if stopped_result is not None:
+        return stopped_result
+
+    total, size = session.index["total"], session.index["batch_size"]
+    if session.start == total or (session.current and session.current["status"] == "COMPLETED"):
+        return session.build_result(session.start)
+    if not session.current:
+        session.save_checkpoint("IN_PROGRESS", session.start)
+
+    existing = store.get_extract_batches(session.run_id, entity)
+    if storage.exists(session.prefix + "_SUCCESS"):
+        session.log("RESUMED", phase="manifest")
+        manifest = read_and_validate_manifest(
+            storage, session.uri, entity=entity, run_id=session.run_id
+        )
+        if manifest.get("mode") != "full":
+            raise ExtractValidationError(f"Run ID already in use: {session.run_id}")
+        parts = manifest["parts"]
+        pos = min(total, session.start + size * len(parts))
+        count, deleted = manifest["total_records"], manifest["soft_deleted_count"]
+    else:
+        part_spec = PartWriteSpec(
+            fetch_fn=fetch_fn,
+            max_concurrency=int(cfg.get("api", {}).get("max_concurrency", 5)),
+            storage=storage,
+            run_prefix=session.prefix,
+            compression=cfg.get("storage", {}).get("compression", "snappy"),
+            state_store=store,
+            run_id=session.run_id,
+            entity=entity,
+            soft_delete_on_404=(config["load"].get("append") or {}).get("soft_delete_on_404", True),
+            logger=logger,
+            pool=pool,
+        )
+        deferred, pos, parts = _fetch_full_batches(
+            session, existing, part_spec, should_stop, should_yield
+        )
+        if deferred:
+            return session.build_result(pos, deferred=True)
+        if not parts:
+            return session.build_result(pos, stopped=True)
+        if existing:
+            present = set(storage.list_keys(session.prefix)) if hasattr(storage, "list_keys") else None
+            for part in parts:
+                key = part["object_key"]
+                if not (key in present if present is not None else storage.exists(key)):
+                    raise ExtractValidationError(f"Missing part: {key}")
+        count, deleted = write_success_manifest(
+            storage, session.prefix, session.run_id, entity, parts, full=True
+        )
+
+    store.save_checkpoint(
+        session.run_id, entity, "detail_fetch", "COMPLETED", chunk_index=pos,
+        parquet_path=session.uri, start_date=session.day, end_date=session.day,
+    )
+    session.save_checkpoint("COMPLETED", pos)
+    return session.build_result(
+        pos, stopped=pos < total, record_count=count, soft_deleted_count=deleted
+    )
 
 
 def extract_entity(
@@ -664,11 +792,14 @@ def extract_entity(
     end_date_override=None,
     resume_cps=None,
     logger=None,
+    force=False,
+    should_stop=lambda: False,
+    should_yield=lambda: False,
 ):
     log = logger or get_ingestion_logger("extract")
     extract_cfg = config["extract"]
     load_cfg = config.get("load") or {}
-    append_cfg = load_cfg.get("append") or load_cfg.get("upsert") or {}
+    append_cfg = load_cfg.get("append") or {}
     soft_delete_on_404 = bool(append_cfg.get("soft_delete_on_404", True))
 
     entity_cfg = extract_cfg["entities"][entity]
@@ -680,38 +811,44 @@ def extract_entity(
 
     strategy = entity_cfg["strategy"]
     default_end = parse_utc_date(end_date_override) or parse_utc_date(normalized_run_date) or utc_today()
+    ctx = _ExtractContext(
+        entity=entity,
+        run_id=run_id,
+        prefix=prefix,
+        storage=storage,
+        store=state_store,
+        api_client=api_client,
+        compression=compression,
+        soft_delete_on_404=soft_delete_on_404,
+        logger=log,
+    )
 
     if strategy == "full":
         return extract_full_refresh(
-            entity=entity,
-            entity_cfg=entity_cfg,
-            run_id=run_id,
-            storage=storage,
-            run_prefix=prefix,
-            compression=compression,
-            api_client=api_client,
-            state_store=state_store,
-            window_end_date=default_end,
-            logger=log,
+            ctx, entity_cfg, window_end_date=default_end, full=mode == "full"
         )
+    if strategy == "incremental" and mode == "full":
+        def fetch(item_id):
+            return fetch_one_detail(api_client, entity, entity_cfg["detail_endpoint"],
+                                    item_id, entity_cfg.get("append_to_response"))
+
+        workers = int(extract_cfg.get("api", {}).get("max_concurrency", 5))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return extract_full_ids(
+                entity, run_id, parse_utc_date(normalized_run_date), config, state_store,
+                storage, fetch, log, pool=pool, force=force,
+                should_stop=should_stop, should_yield=should_yield,
+            )
     if strategy == "incremental":
         return extract_incremental_changes(
-            entity=entity,
+            ctx=ctx,
             entity_cfg=entity_cfg,
             extract_cfg=extract_cfg,
-            soft_delete_on_404=soft_delete_on_404,
-            run_id=run_id,
             run_date_utc=normalized_run_date,
-            storage=storage,
-            run_prefix=prefix,
-            compression=compression,
-            api_client=api_client,
-            state_store=state_store,
             watermark_date=watermark_date,
             mode=mode,
             start_date_override=start_date_override,
             end_date_override=end_date_override,
             resume_cps=resume_cps,
-            logger=log,
         )
     raise ValueError(f"Chiến lược extract không được hỗ trợ cho {entity}: {strategy!r}")

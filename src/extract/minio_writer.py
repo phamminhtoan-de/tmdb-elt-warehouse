@@ -1,4 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Any
 from urllib.parse import quote
 
 from src.common.parquet import make_record, records_to_parquet_bytes
@@ -11,13 +14,11 @@ def run_prefix(entity, run_id):
     return f"{entity}/run_id={quote(run_id, safe='')}/"
 
 
-def save_changed_ids_object(storage, object_key, ids_iterable, batch_size, remaining_count=0):
+def save_changed_ids_object(storage, object_key, ids_iterable, batch_size):
     payload = {
         "batch_size": int(batch_size),
         "ids": sorted({int(x) for x in ids_iterable}),
     }
-    if remaining_count:
-        payload["remaining_count"] = remaining_count
     storage.put_json(object_key, payload)
 
 
@@ -30,44 +31,8 @@ def load_changed_ids_object(storage, object_key, default_batch_size):
             raise ExtractValidationError(f"Danh sách ID không hợp lệ tại {object_key}")
         ids = {int(x) for x in data["ids"]}
         batch_size = int(data.get("batch_size") or default_batch_size)
-        return ids, batch_size, data.get("remaining_count")
-    return {int(x) for x in data}, int(default_batch_size), None
-
-
-def save_remaining_ids_object(
-    storage,
-    object_key,
-    ids_iterable,
-    batch_size,
-    window_start_date,
-    window_end_date,
-    source_run_id,
-):
-    payload = {
-        "batch_size": int(batch_size),
-        "window_start_date": window_start_date.isoformat() if window_start_date is not None else None,
-        "window_end_date": window_end_date.isoformat() if window_end_date is not None else None,
-        "source_run_id": str(source_run_id),
-        "ids": sorted({int(x) for x in ids_iterable}),
-    }
-    storage.put_json(object_key, payload)
-
-
-def load_remaining_ids_object(storage, object_key, default_batch_size):
-    if not storage.exists(object_key):
-        return [], int(default_batch_size), None, None, None
-    data = storage.get_json(object_key)
-    if isinstance(data, dict):
-        ids = sorted({int(x) for x in (data.get("ids") or [])})
-        batch_size = int(data.get("batch_size") or default_batch_size)
-        return (
-            ids,
-            batch_size,
-            data.get("window_start_date"),
-            data.get("window_end_date"),
-            data.get("source_run_id"),
-        )
-    return sorted({int(x) for x in data}), int(default_batch_size), None, None, None
+        return ids, batch_size
+    return {int(x) for x in data}, int(default_batch_size)
 
 
 def upload_verified_part(storage, object_key, records, compression):
@@ -83,7 +48,7 @@ def upload_verified_part(storage, object_key, records, compression):
     return row_count
 
 
-def write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts):
+def write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts, *, full=False):
     total_records = sum(int(part["record_count"]) for part in manifest_parts)
     soft_deleted_count = sum(int(part["soft_deleted_count"]) for part in manifest_parts)
     manifest = {
@@ -93,6 +58,8 @@ def write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts):
         "total_records": total_records,
         "soft_deleted_count": soft_deleted_count,
     }
+    if full:
+        manifest["mode"] = "full"
     storage.put_json(f"{run_prefix}_SUCCESS", manifest)
     return total_records, soft_deleted_count
 
@@ -122,11 +89,12 @@ def fetch_batch_records(
     run_id,
     soft_delete_on_404,
     logger,
+    pool=None,
 ):
     batch_records = []
     soft_deleted_in_batch = 0
 
-    with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
+    with (nullcontext(pool) if pool is not None else ThreadPoolExecutor(max_workers=max_concurrency)) as executor:
         futures = {executor.submit(fetch_fn, item): item for item in batch}
         for future in as_completed(futures):
             rec_id, data, is_deleted = future.result()
@@ -134,8 +102,8 @@ def fetch_batch_records(
                 continue
             if is_deleted and not soft_delete_on_404:
                 logger.warning(
-                    "Bỏ qua HTTP 404 cho %s id=%s (soft_delete_on_404=false)",
-                    entity,
+                    "entity=%s | run_id=%s | status=SKIPPED | reason=http_404 | id=%s",
+                    entity, run_id,
                     rec_id,
                 )
                 continue
@@ -144,6 +112,81 @@ def fetch_batch_records(
             batch_records.append(make_record(rec_id, data, run_id, is_deleted=is_deleted))
 
     return batch_records, soft_deleted_in_batch
+
+
+@dataclass(frozen=True)
+class PartWriteSpec:
+    fetch_fn: Any
+    max_concurrency: int
+    storage: Any
+    run_prefix: str
+    compression: str
+    state_store: Any
+    run_id: str
+    entity: str
+    soft_delete_on_404: bool
+    logger: Any
+    pool: Any = None
+
+
+def reuse_completed_part(prior, batch_index, object_key, *, storage=None, strict_key=False):
+    if prior is None or prior.get("status") != "SUCCESS":
+        return None
+    if strict_key:
+        if prior["object_key"] != object_key:
+            raise ExtractValidationError(f"Part mismatch: {object_key}")
+    elif storage is not None and not storage.exists(object_key):
+        return None
+    return {
+        "batch_index": int(batch_index),
+        "object_key": object_key,
+        "record_count": int(prior["record_count"]),
+        "soft_deleted_count": int(prior["soft_deleted_count"]),
+    }
+
+
+def write_detail_part(spec, batch, batch_index, object_key):
+    try:
+        batch_records, soft_deleted_in_batch = fetch_batch_records(
+            batch=batch,
+            fetch_fn=spec.fetch_fn,
+            max_concurrency=spec.max_concurrency,
+            entity=spec.entity,
+            run_id=spec.run_id,
+            soft_delete_on_404=spec.soft_delete_on_404,
+            logger=spec.logger,
+            pool=spec.pool,
+        )
+        row_count = upload_verified_part(spec.storage, object_key, batch_records, spec.compression)
+
+        if spec.state_store is not None:
+            spec.state_store.upsert_extract_batch_status(
+                run_id=spec.run_id,
+                entity=spec.entity,
+                batch_index=batch_index,
+                object_key=object_key,
+                status="SUCCESS",
+                record_count=row_count,
+                soft_deleted_count=soft_deleted_in_batch,
+            )
+            spec.state_store.save_checkpoint(
+                run_id=spec.run_id,
+                entity=spec.entity,
+                phase="detail_fetch",
+                status="IN_PROGRESS",
+                last_processed_id=max(batch),
+                parquet_path=spec.storage.build_uri(spec.run_prefix),
+            )
+
+        return {
+            "batch_index": batch_index,
+            "object_key": object_key,
+            "record_count": row_count,
+            "soft_deleted_count": soft_deleted_in_batch,
+        }
+    except Exception:
+        mark_extract_batch_failed(spec.state_store, spec.run_id, spec.entity, batch_index, object_key)
+        raise
 
 
 def run_batched_fetch_minio(
@@ -163,6 +206,18 @@ def run_batched_fetch_minio(
     if not items:
         return []
 
+    spec = PartWriteSpec(
+        fetch_fn=fetch_fn,
+        max_concurrency=max_concurrency,
+        storage=storage,
+        run_prefix=run_prefix,
+        compression=compression,
+        state_store=state_store,
+        run_id=run_id,
+        entity=entity,
+        soft_delete_on_404=soft_delete_on_404,
+        logger=logger,
+    )
     batches = [
         (batch_index, f"{run_prefix}part-{batch_index:05d}.parquet", items[offset : offset + batch_size])
         for batch_index, offset in enumerate(range(0, len(items), batch_size), start=1)
@@ -179,68 +234,18 @@ def run_batched_fetch_minio(
 
     manifest_parts = []
     for batch_index, object_key, batch in batches:
-        batch_state = existing.get(batch_index)
-        if (
-            batch_state is not None
-            and batch_state["status"] == "SUCCESS"
-            and storage.exists(object_key)
-        ):
+        reused = reuse_completed_part(
+            existing.get(batch_index), batch_index, object_key, storage=storage
+        )
+        if reused is not None:
             logger.info(
-                "Bỏ qua batch %d (%s) đã SUCCESS trên DB & MinIO",
-                batch_index,
+                "entity=%s | run_id=%s | mode=incremental | status=REUSED | batch=%d | key=%s",
+                entity, run_id, batch_index,
                 object_key,
             )
-            manifest_parts.append(
-                {
-                    "batch_index": batch_index,
-                    "object_key": object_key,
-                    "record_count": int(batch_state["record_count"]),
-                    "soft_deleted_count": int(batch_state["soft_deleted_count"]),
-                }
-            )
+            manifest_parts.append(reused)
             continue
 
-        try:
-            batch_records, soft_deleted_in_batch = fetch_batch_records(
-                batch=batch,
-                fetch_fn=fetch_fn,
-                max_concurrency=max_concurrency,
-                entity=entity,
-                run_id=run_id,
-                soft_delete_on_404=soft_delete_on_404,
-                logger=logger,
-            )
-            row_count = upload_verified_part(storage, object_key, batch_records, compression)
-
-            if state_store is not None:
-                state_store.upsert_extract_batch_status(
-                    run_id=run_id,
-                    entity=entity,
-                    batch_index=batch_index,
-                    object_key=object_key,
-                    status="SUCCESS",
-                    record_count=row_count,
-                    soft_deleted_count=soft_deleted_in_batch,
-                )
-                state_store.save_checkpoint(
-                    run_id=run_id,
-                    entity=entity,
-                    phase="detail_fetch",
-                    status="IN_PROGRESS",
-                    last_processed_id=max(batch),
-                    parquet_path=storage.build_uri(run_prefix),
-                )
-
-            manifest_parts.append(
-                {
-                    "batch_index": batch_index,
-                    "object_key": object_key,
-                    "record_count": row_count,
-                    "soft_deleted_count": soft_deleted_in_batch,
-                }
-            )
-        except Exception:
-            mark_extract_batch_failed(state_store, run_id, entity, batch_index, object_key)
-            raise
+        manifest_parts.append(write_detail_part(spec, batch, batch_index, object_key))
 
     return manifest_parts
