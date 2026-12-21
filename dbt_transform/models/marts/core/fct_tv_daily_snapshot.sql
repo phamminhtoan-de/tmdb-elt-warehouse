@@ -2,6 +2,7 @@
     config(
         materialized='incremental',
         unique_key=['tv_key', 'snapshot_date_key'],
+        indexes=[{'columns': ['tv_key', 'snapshot_date_key'], 'unique': true}],
         incremental_strategy='merge',
         post_hook="delete from {{ this }} where not exists (select 1 from {{ ref('dim_tv') }} d where d.tv_key = {{ this }}.tv_key)"
     )
@@ -21,8 +22,11 @@ from {{ ref('int_tv_daily_dedup') }} f
 inner join {{ ref('dim_tv') }} t
     on f.tv_id = t.tv_id
 {% if is_incremental() %}
-where f.snapshot_date >= (
-    select coalesce(max(to_date(snapshot_date_key::text, 'YYYYMMDD')), date '1870-01-01')
-    from {{ this }}
+where not exists (
+    select 1
+    from {{ this }} as existing
+    where existing.tv_key = t.tv_key
+      and existing.snapshot_date_key = to_char(f.snapshot_date, 'YYYYMMDD')::int
+      and existing.snapshot_loaded_at = f.loaded_at
 )
 {% endif %}
