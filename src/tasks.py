@@ -22,7 +22,11 @@ from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger
 from src.storage import MinioStorage, is_s3_uri, parse_s3_uri
 from src.store import StateStore
-from src.validators import validate_required_entities, validate_run_parquet_dataset
+from src.validators import (
+    read_and_validate_manifest,
+    validate_required_entities,
+    validate_run_parquet_dataset,
+)
 
 
 def _build_storage(config):
@@ -135,6 +139,8 @@ def run_extract_task(
             verified = validate_run_parquet_dataset(
                 active_storage,
                 run_uri,
+                entity=entity,
+                run_id=run_id,
                 allow_zero_records=allow_zero,
             )
             explicit_run_date = parse_utc_date(run_date_utc)
@@ -190,6 +196,8 @@ def run_extract_task(
         validate_run_parquet_dataset(
             active_storage,
             result["parquet_path"],
+            entity=entity,
+            run_id=run_id,
             expected_count=result["record_count"],
             allow_zero_records=allow_zero,
         )
@@ -235,7 +243,9 @@ def run_load_task(
 
     active_storage = storage if storage is not None else _build_storage(config)
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
-    validate_run_parquet_dataset(active_storage, parquet_path, allow_zero_records=allow_zero)
+    manifest = read_and_validate_manifest(
+        active_storage, parquet_path, allow_zero_records=allow_zero, entity=entity, run_id=run_id
+    )
 
     load_logger = get_ingestion_logger("load")
 
@@ -265,8 +275,10 @@ def run_load_task(
             load_config=load_cfg,
             state_store=store,
             synced_date=None if has_remaining else parsed_synced_date,
+            manifest=manifest,
             logger=load_logger,
             storage=active_storage,
+            allow_zero_records=allow_zero,
         )
         return {
             "entity": entity,
@@ -274,7 +286,7 @@ def run_load_task(
             "records_loaded": int(load_result["records_loaded"]),
             "skipped": bool(load_result["skipped"]),
             "synced_date": None if has_remaining else parsed_synced_date.isoformat(),
-            "watermark_updated": (not has_remaining) and (not bool(load_result["skipped"])),
+            "watermark_updated": load_result["watermark_updated"],
         }
 
     if conn is None:

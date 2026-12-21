@@ -119,7 +119,12 @@ class MinioStorage:
         )
 
     def get_bytes(self, object_key):
-        response = self.client.get_object(self.bucket, str(object_key).lstrip("/"))
+        try:
+            response = self.client.get_object(self.bucket, str(object_key).lstrip("/"))
+        except S3Error as exc:
+            if exc.code in {"NoSuchKey", "NoSuchObject"}:
+                raise FileNotFoundError(object_key) from exc
+            raise
         try:
             return response.read()
         finally:

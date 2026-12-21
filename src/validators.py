@@ -81,12 +81,7 @@ def _is_string_type(arrow_type):
     return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
 
 
-def validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
-    try:
-        table = pq.read_table(pa.BufferReader(data))
-    except Exception as exc:
-        raise ParquetValidationError(f"Không thể đọc dữ liệu Parquet {label}: {exc}") from exc
-
+def validate_parquet_table(table, expected_count=None, allow_zero_records=True, label="parquet"):
     actual_columns = list(table.schema.names)
     if actual_columns != EXPECTED_COLUMNS:
         raise ParquetValidationError(
@@ -116,7 +111,66 @@ def validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, l
     return num_rows
 
 
-def validate_run_parquet_dataset(storage, run_uri, expected_count=None, allow_zero_records=True):
+def read_and_validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
+    try:
+        table = pq.read_table(pa.BufferReader(data))
+    except Exception as exc:
+        raise ParquetValidationError(f"Không thể đọc dữ liệu Parquet {label}: {exc}") from exc
+
+    num_rows = validate_parquet_table(
+        table,
+        expected_count=expected_count,
+        allow_zero_records=allow_zero_records,
+        label=label,
+    )
+    return table, num_rows
+
+
+def validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
+    _, num_rows = read_and_validate_parquet_bytes(
+        data,
+        expected_count=expected_count,
+        allow_zero_records=allow_zero_records,
+        label=label,
+    )
+    return num_rows
+
+
+def validate_manifest_identity(manifest, entity, run_id):
+    if not isinstance(manifest, dict) or manifest.get("entity") != entity:
+        raise ParquetValidationError(f"Manifest không khớp entity {entity!r}")
+    if manifest.get("run_id") != str(run_id):
+        raise ParquetValidationError(f"Manifest không khớp run_id {run_id!r}")
+
+
+def validate_manifest_structure(manifest, allow_zero_records=True, entity=None, run_id=None, label="_SUCCESS"):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("parts"), list):
+        raise ParquetValidationError(f"Manifest _SUCCESS không hợp lệ tại {label}")
+    if entity is not None or run_id is not None:
+        validate_manifest_identity(manifest, entity, run_id)
+    if "total_records" not in manifest or isinstance(manifest["total_records"], bool):
+        raise ParquetValidationError(f"Manifest _SUCCESS thiếu 'total_records' tại {label}")
+    try:
+        manifest_total = int(manifest["total_records"])
+    except (TypeError, ValueError) as exc:
+        raise ParquetValidationError(
+            f"Manifest _SUCCESS có 'total_records' không hợp lệ tại {label}: {manifest['total_records']!r}"
+        ) from exc
+    if manifest_total < 0:
+        raise ParquetValidationError(
+            f"Manifest _SUCCESS có 'total_records' âm tại {label}: {manifest_total}"
+        )
+    if not allow_zero_records and manifest_total == 0:
+        raise ParquetValidationError(f"Dataset Parquet rỗng (0 dòng) tại {label}")
+    for part in manifest["parts"]:
+        if not isinstance(part, dict) or not part.get("object_key"):
+            raise ParquetValidationError(f"Thông tin part không hợp lệ trong {label}: {part!r}")
+    return manifest
+
+
+def read_and_validate_manifest(storage, run_uri, allow_zero_records=True, entity=None, run_id=None):
+    if storage is None:
+        raise ParquetValidationError("Thiếu MinioStorage để đọc manifest từ MinIO")
     bucket, prefix = parse_s3_uri(run_uri)
     if bucket != storage.bucket:
         raise ParquetValidationError(
@@ -133,16 +187,27 @@ def validate_run_parquet_dataset(storage, run_uri, expected_count=None, allow_ze
     except Exception as exc:
         raise ParquetValidationError(f"Không thể đọc manifest _SUCCESS tại {success_key}: {exc}") from exc
 
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("parts"), list):
-        raise ParquetValidationError(f"Manifest _SUCCESS không hợp lệ tại {success_key}")
-    if "total_records" not in manifest or isinstance(manifest["total_records"], bool):
-        raise ParquetValidationError(f"Manifest _SUCCESS thiếu 'total_records' tại {success_key}")
+    return validate_manifest_structure(
+        manifest,
+        allow_zero_records=allow_zero_records,
+        entity=entity,
+        run_id=run_id,
+        label=success_key,
+    )
+
+
+def validate_run_parquet_dataset(storage, run_uri, expected_count=None, allow_zero_records=True, entity=None, run_id=None):
+    manifest = read_and_validate_manifest(
+        storage,
+        run_uri,
+        allow_zero_records=allow_zero_records,
+        entity=entity,
+        run_id=run_id,
+    )
 
     total_rows = 0
     total_soft_deleted = 0
     for part in manifest["parts"]:
-        if not isinstance(part, dict) or not part.get("object_key"):
-            raise ParquetValidationError(f"Thông tin part không hợp lệ trong {success_key}: {part!r}")
         object_key = part["object_key"]
         if not storage.exists(object_key):
             raise ParquetValidationError(f"Thiếu file part trên MinIO: {object_key}")

@@ -6,10 +6,14 @@ import json
 from psycopg2 import sql
 
 from src.logger import get_ingestion_logger
-from src.parquet_writer import read_parquet_bytes
-from src.storage import parse_s3_uri
 from src.store import StateStore
-from src.validators import validate_post_load_count
+from src.validators import (
+    ParquetValidationError,
+    read_and_validate_manifest,
+    read_and_validate_parquet_bytes,
+    validate_manifest_structure,
+    validate_post_load_count,
+)
 
 
 def _format_copy_cell_payload(value):
@@ -93,29 +97,15 @@ def _parse_utc_ts(value):
     return dt.astimezone(timezone.utc)
 
 
-def _read_manifest(storage, run_uri):
-    if storage is None:
-        raise ValueError("Thiếu MinioStorage để đọc dữ liệu từ MinIO")
-    bucket, prefix = parse_s3_uri(run_uri)
-    if bucket != storage.bucket:
-        raise ValueError(f"Bucket không khớp tại {run_uri}: nhận {bucket}, cần {storage.bucket}")
-    normalized_prefix = prefix if not prefix or prefix.endswith("/") else f"{prefix}/"
-    return storage.get_json(f"{normalized_prefix}_SUCCESS")
-
-
-def _iter_manifest_parts(storage, manifest, soft_delete_on_404=True):
-    parts = manifest.get("parts") or []
-    for part in parts:
-        data = storage.get_bytes(part["object_key"])
-        table = read_parquet_bytes(data)
-        if table.num_rows == 0:
-            continue
-        part_rows = []
-        for row in table.to_pylist():
+def _iter_validated_part_chunks(table, batch_size=500, soft_delete_on_404=True):
+    chunk_size = max(1, int(batch_size))
+    for record_batch in table.to_batches(max_chunksize=chunk_size):
+        chunk_rows = []
+        for row in record_batch.to_pylist():
             is_deleted = bool(row["is_deleted"]) if row["is_deleted"] is not None else False
             if not soft_delete_on_404 and is_deleted:
                 continue
-            part_rows.append(
+            chunk_rows.append(
                 (
                     int(row["id"]) if row["id"] is not None else None,
                     row["payload"],
@@ -124,8 +114,8 @@ def _iter_manifest_parts(storage, manifest, soft_delete_on_404=True):
                     _parse_utc_ts(row["extracted_at"]) if row["extracted_at"] is not None else None,
                 )
             )
-        if part_rows:
-            yield part_rows
+        if chunk_rows:
+            yield chunk_rows
 
 
 def load_parquet_to_target(
@@ -139,6 +129,8 @@ def load_parquet_to_target(
     logger=None,
     rows_override=None,
     storage=None,
+    manifest=None,
+    allow_zero_records=True,
 ):
     log = logger or get_ingestion_logger("load")
     target_schema = load_config["target_schema"]
@@ -161,8 +153,23 @@ def load_parquet_to_target(
         batch_id = str(filtered_override[0][3] if filtered_override and filtered_override[0][3] else run_id)
         manifest = None
     else:
-        manifest = _read_manifest(storage, parquet_path)
-        batch_id = str(manifest.get("run_id") or run_id)
+        if manifest is None:
+            manifest = read_and_validate_manifest(
+                storage,
+                parquet_path,
+                allow_zero_records=allow_zero_records,
+                entity=entity,
+                run_id=run_id,
+            )
+        else:
+            validate_manifest_structure(
+                manifest,
+                allow_zero_records=allow_zero_records,
+                entity=entity,
+                run_id=run_id,
+                label=parquet_path,
+            )
+        batch_id = str(run_id)
         filtered_override = None
 
     store = state_store or StateStore(conn, metadata_schema=metadata_schema)
@@ -180,29 +187,67 @@ def load_parquet_to_target(
                 return {
                     "records_loaded": 0,
                     "skipped": True,
+                    "watermark_updated": False,
                     "batch_id": batch_id,
                 }
 
             store.upsert_batch_status(batch_id, entity, "RUNNING", records_loaded=0, cur=cur)
 
-            part_iter = (
-                ([filtered_override] if filtered_override else [])
-                if rows_override is not None
-                else _iter_manifest_parts(storage, manifest, soft_delete_on_404=soft_delete_on_404)
-            )
+            raw_rows_read = 0
+            eligible_rows_loaded = 0
 
-            total_rows = 0
-            for part_rows in part_iter:
-                if not part_rows:
-                    continue
-                total_rows += len(part_rows)
-                append_to_target(
-                    cur,
-                    target_schema,
-                    target_table,
-                    part_rows,
-                    batch_size=batch_size,
-                )
+            if rows_override is not None:
+                raw_rows_read = len(rows_override)
+                if filtered_override:
+                    eligible_rows_loaded = len(filtered_override)
+                    append_to_target(
+                        cur,
+                        target_schema,
+                        target_table,
+                        filtered_override,
+                        batch_size=batch_size,
+                    )
+            else:
+                if storage is None:
+                    raise ValueError("Thiếu MinioStorage để đọc dữ liệu từ MinIO")
+                for part in manifest["parts"]:
+                    object_key = part["object_key"]
+                    try:
+                        data = storage.get_bytes(object_key)
+                    except FileNotFoundError as exc:
+                        raise ParquetValidationError(f"Thiếu file part trên MinIO: {object_key}") from exc
+                    table, part_rows = read_and_validate_parquet_bytes(
+                        data,
+                        expected_count=part.get("record_count"),
+                        allow_zero_records=True,
+                        label=object_key,
+                    )
+                    del data
+                    raw_rows_read += part_rows
+
+                    if part_rows > 0:
+                        for chunk_rows in _iter_validated_part_chunks(
+                            table,
+                            batch_size=batch_size,
+                            soft_delete_on_404=soft_delete_on_404,
+                        ):
+                            eligible_rows_loaded += len(chunk_rows)
+                            append_to_target(
+                                cur,
+                                target_schema,
+                                target_table,
+                                chunk_rows,
+                                batch_size=batch_size,
+                            )
+                    del table
+
+                manifest_total = int(manifest["total_records"])
+                if raw_rows_read != manifest_total:
+                    raise ParquetValidationError(
+                        f"Tổng số dòng trong các part ({raw_rows_read}) không khớp manifest ({manifest_total}) tại {parquet_path}"
+                    )
+                if not allow_zero_records and raw_rows_read == 0:
+                    raise ParquetValidationError(f"Dataset Parquet rỗng (0 dòng) tại {parquet_path}")
 
             if verify_post:
                 actual_count = _count_loaded_batch_rows(
@@ -210,7 +255,7 @@ def load_parquet_to_target(
                 )
                 validate_post_load_count(
                     actual_count=actual_count,
-                    expected_count=total_rows,
+                    expected_count=eligible_rows_loaded,
                     target_schema=target_schema,
                     target_table=target_table,
                     batch_id=batch_id,
@@ -220,23 +265,26 @@ def load_parquet_to_target(
                 batch_id,
                 entity,
                 "SUCCESS",
-                records_loaded=total_rows,
+                records_loaded=eligible_rows_loaded,
                 cur=cur,
             )
 
-            if synced_date is not None:
-                store.update_watermark(entity, synced_date, batch_id, cur=cur)
+            watermark_updated = synced_date is not None and store.update_watermark(
+                entity, synced_date, batch_id, cur=cur
+            )
 
         conn.commit()
         log.info(
-            "Đã Blind Append %d dòng vào %s.%s và chốt SUCCESS + Watermark (batch_id=%s)",
-            total_rows,
+            "Đã nạp %d dòng vào %s.%s (batch_id=%s, watermark_updated=%s)",
+            eligible_rows_loaded,
             target_schema,
             target_table,
             batch_id,
+            watermark_updated,
         )
         return {
-            "records_loaded": total_rows,
+            "records_loaded": eligible_rows_loaded,
+            "watermark_updated": watermark_updated,
             "skipped": False,
             "batch_id": batch_id,
         }
@@ -263,7 +311,7 @@ def load_parquet_to_target(
                 store.upsert_batch_status(batch_id, entity, "FAILED", records_loaded=0)
                 conn.commit()
             except Exception:
-                conn.rollbak()
+                conn.rollback()
                 log.exception(
                     "Không ghi được trạng thái FAILED cho %s (batch_id=%s)",
                     entity,

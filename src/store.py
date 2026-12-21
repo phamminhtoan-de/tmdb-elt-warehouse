@@ -46,11 +46,13 @@ class StateStore:
 
         if cur is not None:
             cur.execute(query, (entity, sync_date, run_id))
-            return
+            return cur.rowcount == 1
 
         with self.conn.cursor() as own_cur:
             own_cur.execute(query, (entity, sync_date, run_id))
+            updated = own_cur.rowcount == 1
         self.conn.commit()
+        return updated
 
     def lock_batch_for_load(self, batch_id, entity, cur):
         insert_query = sql.SQL(
