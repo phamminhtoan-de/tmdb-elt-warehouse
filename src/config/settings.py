@@ -22,10 +22,10 @@ DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY")
-MINIO_BUCKET = os.getenv("MINIO_BUCKET", "tmdb-raw")
+MINIO_BUCKET = os.getenv("MINIO_BUCKET")
 MINIO_SECURE = str(os.getenv("MINIO_SECURE", "false")).strip().lower() in {"1", "true", "yes"}
 
 VALID_EXTRACT_MODES = {"incremental", "full"}
@@ -161,7 +161,7 @@ def load_ingestion_config(config_path=INGESTION_CONFIG_PATH):
     return raw
 
 
-def validate_config(config=None):
+def validate_config(config=None, *, require_api=True):
     storage_cfg = ((config or {}).get("extract") or {}).get("storage") or {}
     effective_bucket = storage_cfg.get("bucket") or MINIO_BUCKET
 
@@ -177,6 +177,8 @@ def validate_config(config=None):
         "MINIO_SECRET_KEY": MINIO_SECRET_KEY,
         "MINIO_BUCKET": effective_bucket,
     }
+    if not require_api:
+        required.pop("TMDB_ACCESS_TOKEN (ACCESS_TOKEN)")
     missing = [name for name, val in required.items() if not str(val or "").strip()]
     if missing:
         raise ValueError(f"Thiếu cấu hình bắt buộc trong .env: {', '.join(missing)}")

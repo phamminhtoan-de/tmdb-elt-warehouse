@@ -217,7 +217,18 @@ def copy_manifest_parts(
     return eligible_rows_loaded
 
 
-def handle_load_failure(conn, store, target_schema, target_table, entity, batch_id, log):
+def delete_batch_rows(cur, target_schema, target_table, batch_id):
+    query = sql.SQL("DELETE FROM {schema}.{table} WHERE batch_id = %s").format(
+        schema=sql.Identifier(target_schema),
+        table=sql.Identifier(target_table),
+    )
+    cur.execute(query, (str(batch_id),))
+    return max(0, cur.rowcount)
+
+
+def handle_load_failure(
+    conn, store, target_schema, target_table, entity, batch_id, log, mark_failed=True
+):
     log.exception(
         "Lỗi trong transaction load %s.%s (batch_id=%s), tiến hành rollback và giữ nguyên Watermark",
         target_schema,
@@ -231,6 +242,14 @@ def handle_load_failure(conn, store, target_schema, target_table, entity, batch_
             "Không thể rollback transaction load %s.%s (batch_id=%s)",
             target_schema,
             target_table,
+            batch_id,
+        )
+        return
+
+    if not mark_failed:
+        log.warning(
+            "Replace %s (batch_id=%s) thất bại, rollback đã khôi phục dữ liệu cũ nên giữ trạng thái SUCCESS",
+            entity,
             batch_id,
         )
         return
@@ -260,6 +279,7 @@ def load_parquet_to_target(
     storage=None,
     manifest=None,
     allow_zero_records=True,
+    replace=False,
 ):
     log = logger or get_ingestion_logger("load")
     target_schema = load_config["target_schema"]
@@ -285,11 +305,13 @@ def load_parquet_to_target(
     )
 
     store = state_store or StateStore(conn, metadata_schema=metadata_schema)
+    prior_success = False
 
     try:
         with conn.cursor() as cur:
             existing = store.lock_batch_for_load(batch_id, entity, cur=cur)
-            if existing["status"] == "SUCCESS":
+            prior_success = existing["status"] == "SUCCESS"
+            if prior_success and not replace:
                 conn.commit()
                 log.info(
                     "Batch %s cho %s đã SUCCESS trước đó, bỏ qua không nạp trùng",
@@ -304,6 +326,17 @@ def load_parquet_to_target(
                 }
 
             store.upsert_batch_status(batch_id, entity, "RUNNING", records_loaded=0, cur=cur)
+
+            if replace:
+                deleted = delete_batch_rows(cur, target_schema, target_table, batch_id)
+                log.info(
+                    "Replace batch %s cho %s: đã xoá %d dòng cũ trong %s.%s trước khi nạp lại",
+                    batch_id,
+                    entity,
+                    deleted,
+                    target_schema,
+                    target_table,
+                )
 
             if rows_override is not None:
                 eligible_rows_loaded = len(filtered_override)
@@ -368,5 +401,14 @@ def load_parquet_to_target(
             "batch_id": batch_id,
         }
     except Exception:
-        handle_load_failure(conn, store, target_schema, target_table, entity, batch_id, log)
+        handle_load_failure(
+            conn,
+            store,
+            target_schema,
+            target_table,
+            entity,
+            batch_id,
+            log,
+            mark_failed=not (replace and prior_success),
+        )
         raise

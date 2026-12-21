@@ -78,6 +78,20 @@ class StateStore:
 
         return self.execute_write(query, (entity, sync_date, run_id), cur=cur) == 1
 
+    def successful_runs(self, entity, run_ids):
+        if not run_ids:
+            return set()
+        with self.conn.cursor() as cur:
+            # A preview must also work before the first schema initialization.
+            cur.execute("SELECT to_regclass(%s)", (f'"{self.metadata_schema}".ingestion_batches',))
+            if cur.fetchone()[0] is None:
+                return set()
+            cur.execute(sql.SQL(
+                "SELECT batch_id FROM {}.ingestion_batches "
+                "WHERE entity = %s AND status = 'SUCCESS' AND batch_id = ANY(%s)"
+            ).format(sql.Identifier(self.metadata_schema)), (entity, list(run_ids)))
+            return {row[0] for row in cur.fetchall()}
+
     def lock_batch_for_load(self, batch_id, entity, cur):
         insert_query = sql.SQL(
             """
@@ -192,6 +206,19 @@ class StateStore:
                     status,
                 ),
             )
+        self.conn.commit()
+
+    def reset_run(self, run_id, entity):
+        """Xoá checkpoint và extract_batches của (run_id, entity) để extract lại từ đầu (--force)."""
+        with self.conn.cursor() as cur:
+            for table in ("pipeline_checkpoints", "extract_batches"):
+                cur.execute(
+                    sql.SQL("DELETE FROM {schema}.{table} WHERE run_id = %s AND entity = %s").format(
+                        schema=sql.Identifier(self.metadata_schema),
+                        table=sql.Identifier(table),
+                    ),
+                    (str(run_id), str(entity)),
+                )
         self.conn.commit()
 
     def get_checkpoint(self, run_id, entity, phase):

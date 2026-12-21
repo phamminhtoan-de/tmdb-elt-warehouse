@@ -138,6 +138,19 @@ class MinioStorage:
     def get_json(self, object_key):
         return json.loads(self.get_bytes(object_key).decode("utf-8"))
 
+    def remove(self, object_key):
+        self.client.remove_object(self.bucket, str(object_key).lstrip("/"))
+
+    def list_success_markers(self, prefix):
+        """Trả về [(object_key, last_modified_utc)] của mọi marker `_SUCCESS` dưới prefix."""
+        found = []
+        for obj in self.client.list_objects(
+            self.bucket, prefix=str(prefix).lstrip("/"), recursive=True
+        ):
+            if obj.object_name.endswith("/_SUCCESS"):
+                found.append((obj.object_name, obj.last_modified))
+        return found
+
     def exists(self, object_key):
         try:
             self.client.stat_object(self.bucket, str(object_key).lstrip("/"))

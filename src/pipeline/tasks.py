@@ -16,7 +16,7 @@ from src.extract.extractor import (
     parse_utc_date,
     utc_today,
 )
-from src.extract.minio_writer import load_remaining_ids_object
+from src.extract.minio_writer import load_remaining_ids_object, run_prefix
 from src.load.connections import get_connection, init_metadata_and_targets, run_transaction_with_retry
 from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger
@@ -140,6 +140,11 @@ def init_db_task(
             conn.close()
 
 
+def reset_extract(store, storage, entity, run_id):
+    store.reset_run(run_id, entity)
+    storage.remove(f"{run_prefix(entity, run_id)}_SUCCESS")
+
+
 def run_extract_task(
     entity,
     run_id,
@@ -152,6 +157,7 @@ def run_extract_task(
     conn=None,
     config_override=None,
     storage=None,
+    force=False,
 ):
     config = load_validated_config(config_path, config_override)
     extract_cfg = config["extract"]
@@ -189,6 +195,14 @@ def run_extract_task(
 
     try:
         store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
+        if force:
+            extract_logger.warning(
+                "FORCE extract %s (run_id=%s): xoá checkpoint/extract_batches và marker _SUCCESS cũ",
+                entity,
+                run_id,
+            )
+            reset_extract(store, active_storage, entity, run_id)
+
         resume_cps = store.get_entity_checkpoints(run_id, entity)
         detail_cp = resume_cps.get("detail_fetch")
 
@@ -263,6 +277,8 @@ def run_load_task(
     conn=None,
     config_override=None,
     storage=None,
+    replace=False,
+    update_watermark=True,
 ):
     config = load_validated_config(config_path, config_override)
     extract_cfg = config["extract"]
@@ -285,15 +301,17 @@ def run_load_task(
     def execute_load(active_conn):
         store = StateStore(active_conn, metadata_schema=load_cfg["metadata_schema"])
         parsed_synced_date = parse_utc_date(synced_date)
-        if parsed_synced_date is None:
+        if parsed_synced_date is None and update_watermark:
             cp = store.get_checkpoint(run_id, entity, "detail_fetch") or {}
             parsed_synced_date = parse_utc_date(cp.get("end_date"))
-        if parsed_synced_date is None:
+        if parsed_synced_date is None and update_watermark:
             raise ValueError("Thiếu 'synced_date' hoặc checkpoint Extract hợp lệ (YYYY-MM-DD UTC)")
+        if not update_watermark:
+            parsed_synced_date = None
 
         remaining_cp = store.get_checkpoint(run_id, entity, "remaining_ids")
         has_remaining = has_in_progress_remaining_ids(remaining_cp)
-        if has_remaining:
+        if has_remaining and update_watermark:
             load_logger.info(
                 "Run %s cho %s vẫn còn remaining_ids chưa xử lý hết -> giữ nguyên watermark",
                 run_id,
@@ -312,13 +330,18 @@ def run_load_task(
             logger=load_logger,
             storage=active_storage,
             allow_zero_records=allow_zero,
+            replace=replace,
         )
         return {
             "entity": entity,
             "run_id": run_id,
             "records_loaded": int(load_result["records_loaded"]),
             "skipped": bool(load_result["skipped"]),
-            "synced_date": None if has_remaining else parsed_synced_date.isoformat(),
+            "synced_date": (
+                None
+                if has_remaining or parsed_synced_date is None
+                else parsed_synced_date.isoformat()
+            ),
             "watermark_updated": load_result["watermark_updated"],
         }
 
