@@ -7,7 +7,6 @@ RUN mkdir -p /opt/venvs /opt/tmdb /opt/airflow/logs \
 USER airflow
 
 COPY --chown=airflow:root requirements.txt /opt/tmdb/requirements.txt
-COPY --chown=airflow:root src /opt/tmdb/src
 COPY --chown=airflow:root dbt_transform /opt/tmdb/dbt_transform
 
 RUN python -m venv /opt/venvs/pipeline \
@@ -15,4 +14,6 @@ RUN python -m venv /opt/venvs/pipeline \
     && /opt/venvs/pipeline/bin/pip install --no-cache-dir -r /opt/tmdb/requirements.txt \
     && /opt/venvs/pipeline/bin/dbt deps --project-dir /opt/tmdb/dbt_transform --profiles-dir /opt/tmdb/dbt_transform
 
+RUN pip install --no-cache-dir "$(grep '^minio==' /opt/tmdb/requirements.txt)"
+COPY --chown=airflow:root src /opt/tmdb/src
 ENV PYTHONPATH=/opt/tmdb
