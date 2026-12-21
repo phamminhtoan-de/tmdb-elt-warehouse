@@ -13,5 +13,95 @@ services:
       - minio_data:/data
     restart: unless-stopped
 
+  airflow-db:
+    image: postgres:16-alpine
+    container_name: tmdb_airflow_db
+    environment:
+      POSTGRES_DB: "${AIRFLOW_DB_NAME:-airflow}"
+      POSTGRES_USER: "${AIRFLOW_DB_USER:-airflow}"
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:?Missing AIRFLOW_DB_PASSWORD}"
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER:-airflow} -d ${AIRFLOW_DB_NAME:-airflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    image: tmdb-airflow:3.4.1
+    container_name: tmdb_airflow
+    env_file:
+      - .env
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "2"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "${AIRFLOW_ADMIN_USER:-admin}:admin"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/simple_auth_manager_passwords.json
+      AIRFLOW__CORE__FERNET_KEY: "${AIRFLOW_FERNET_KEY:?Missing AIRFLOW_FERNET_KEY}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${AIRFLOW_JWT_SECRET:?Missing AIRFLOW_JWT_SECRET}"
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://localhost:8080/execution/"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:?Missing AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME:-airflow}"
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Missing AIRFLOW_ADMIN_PASSWORD}"
+      # Warehouse & MinIO inside container (overrides local .env values)
+      DB_HOST: "${AIRFLOW_WAREHOUSE_DB_HOST:-host.docker.internal}"
+      DB_PORT: "${DB_PORT:-5432}"
+      DB_NAME: "${WAREHOUSE_DB_NAME:-tmdb_warehouse_test}"
+      DB_USER: "${DB_USER:?Missing DB_USER}"
+      DB_PASSWORD: "${DB_PASSWORD:?Missing DB_PASSWORD}"
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_ACCESS_KEY: "${MINIO_ACCESS_KEY:?Missing MINIO_ACCESS_KEY}"
+      MINIO_SECRET_KEY: "${MINIO_SECRET_KEY:?Missing MINIO_SECRET_KEY}"
+      MINIO_BUCKET: "${MINIO_BUCKET:-tmdb-raw}"
+      MINIO_SECURE: "${MINIO_SECURE:-false}"
+      API_BASE_URL: "${API_BASE_URL:-https://api.themoviedb.org/3}"
+      ACCESS_TOKEN: "${ACCESS_TOKEN:-}"
+      PYTHONPATH: /opt/tmdb
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    entrypoint: /bin/bash
+    command:
+      - -ceu
+      - |
+        python -c '
+        import json, os, pathlib
+        path = pathlib.Path("/opt/airflow/simple_auth_manager_passwords.json")
+        user = os.environ["AIRFLOW_ADMIN_USER"]
+        pw = os.environ["AIRFLOW_ADMIN_PASSWORD"]
+        path.write_text(json.dumps({user: pw}), encoding="utf-8")
+        os.chmod(path, 0o600)
+        '
+        airflow db migrate
+        airflow pools set tmdb_ingestion 1 "Single-slot TMDB ingestion pool"
+        exec airflow standalone
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+    restart: unless-stopped
+
 volumes:
   minio_data:
+  airflow_db_data:
+  airflow_logs:

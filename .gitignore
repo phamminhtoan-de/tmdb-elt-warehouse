@@ -5,4 +5,7 @@ __pycache__/
 *.pyc
 graphify-out/
 .agents/
+dbt_transform/target/
+dbt_transform/logs/
+dbt_transform/dbt_packages/
 tests/

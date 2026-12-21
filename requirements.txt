@@ -4,3 +4,5 @@ minio==7.2.20
 pyarrow==26.0.1
 PyYAML==6.0.4
 python-dotenv==1.2.4
+dbt-core==1.10.15
+dbt-postgres==1.10.2
