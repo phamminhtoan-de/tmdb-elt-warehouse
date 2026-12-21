@@ -77,7 +77,7 @@ def validate_detail_record(data, entity, endpoint):
     return validate_json_object(data, endpoint)
 
 
-def _is_string_type(arrow_type):
+def is_string_type(arrow_type):
     return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
 
 
@@ -91,13 +91,13 @@ def validate_parquet_table(table, expected_count=None, allow_zero_records=True, 
     schema = table.schema
     if not pa.types.is_int64(schema.field("id").type):
         raise ParquetValidationError(f"Cột 'id' phải là int64 tại {label}")
-    if not _is_string_type(schema.field("payload").type):
+    if not is_string_type(schema.field("payload").type):
         raise ParquetValidationError(f"Cột 'payload' phải là string tại {label}")
     if not pa.types.is_boolean(schema.field("is_deleted").type):
         raise ParquetValidationError(f"Cột 'is_deleted' phải là bool tại {label}")
-    if not _is_string_type(schema.field("batch_id").type):
+    if not is_string_type(schema.field("batch_id").type):
         raise ParquetValidationError(f"Cột 'batch_id' phải là string tại {label}")
-    if not _is_string_type(schema.field("extracted_at").type):
+    if not is_string_type(schema.field("extracted_at").type):
         raise ParquetValidationError(f"Cột 'extracted_at' phải là string tại {label}")
 
     num_rows = table.num_rows

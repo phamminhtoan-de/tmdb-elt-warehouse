@@ -1,15 +1,24 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
-import re
 
+from src.extract.minio_writer import (
+    load_changed_ids_object,
+    load_remaining_ids_object,
+    mark_extract_batch_failed,
+    run_batched_fetch_minio,
+    run_prefix,
+    save_changed_ids_object,
+    save_remaining_ids_object,
+    upload_verified_part,
+    write_success_manifest,
+)
 from src.logger import get_ingestion_logger
-from src.common.parquet import make_record, records_to_parquet_bytes
+from src.common.parquet import make_record
 from src.common.minio_client import is_s3_uri, parse_s3_uri
 from src.common.validators import (
+    ExtractValidationError,
     validate_changes_page,
     validate_detail_record,
     validate_genres_response,
-    validate_parquet_bytes,
 )
 
 TMDB_MAX_CHANGES_WINDOW_DAYS = 14
@@ -89,67 +98,57 @@ def split_date_chunks(start_date, end_date, max_chunk_days=TMDB_MAX_CHANGES_WIND
     return chunks
 
 
-def _safe_dir_name(run_id):
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_id)).strip("_") or "run"
+def split_ids_by_limit(ids, max_ids_per_run):
+    if max_ids_per_run is None:
+        return ids, []
+    limit = int(max_ids_per_run)
+    return ids[:limit], ids[limit:]
 
 
-def _run_prefix(entity, run_id):
-    return f"{entity}/run_id={_safe_dir_name(run_id)}/"
+def extract_page_ids(data, include_adult):
+    valid_ids = []
+    for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        if not include_adult and item.get("adult") is True:
+            continue
+        item_id = item.get("id")
+        if isinstance(item_id, bool) or not isinstance(item_id, int):
+            continue
+        valid_ids.append(item_id)
+    return valid_ids
 
 
-def _save_changed_ids_object(storage, object_key, ids_iterable, batch_size):
-    payload = {
-        "batch_size": int(batch_size),
-        "ids": sorted({int(x) for x in ids_iterable}),
-    }
-    storage.put_json(object_key, payload)
-
-
-def _load_changed_ids_object(storage, object_key, default_batch_size):
-    if not storage.exists(object_key):
-        return set(), int(default_batch_size)
-    data = storage.get_json(object_key)
-    if isinstance(data, dict):
-        ids = {int(x) for x in (data.get("ids") or [])}
-        batch_size = int(data.get("batch_size") or default_batch_size)
-        return ids, batch_size
-    return {int(x) for x in data}, int(default_batch_size)
-
-
-def _save_remaining_ids_object(
+def restore_change_list_state(
+    resume_cp,
     storage,
-    object_key,
-    ids_iterable,
-    batch_size,
-    window_start_date,
-    window_end_date,
-    source_run_id,
+    changed_ids_key,
+    remaining_ids_key,
+    default_batch_size,
+    entity,
+    log,
 ):
-    payload = {
-        "batch_size": int(batch_size),
-        "window_start_date": window_start_date.isoformat() if window_start_date is not None else None,
-        "window_end_date": window_end_date.isoformat() if window_end_date is not None else None,
-        "source_run_id": str(source_run_id),
-        "ids": sorted({int(x) for x in ids_iterable}),
-    }
-    storage.put_json(object_key, payload)
+    if resume_cp is None:
+        return set(), default_batch_size, None
 
+    seen_ids, locked_batch_size, remaining_count = load_changed_ids_object(
+        storage, changed_ids_key, default_batch_size
+    )
+    if resume_cp.get("status") != "COMPLETED" and not remaining_count:
+        return seen_ids, locked_batch_size, None
 
-def _load_remaining_ids_object(storage, object_key, default_batch_size):
-    if not storage.exists(object_key):
-        return [], int(default_batch_size), None, None, None
-    data = storage.get_json(object_key)
-    if isinstance(data, dict):
-        ids = sorted({int(x) for x in (data.get("ids") or [])})
-        batch_size = int(data.get("batch_size") or default_batch_size)
-        return (
-            ids,
-            batch_size,
-            data.get("window_start_date"),
-            data.get("window_end_date"),
-            data.get("source_run_id"),
-        )
-    return sorted({int(x) for x in data}), int(default_batch_size), None, None, None
+    cached = sorted(seen_ids)
+    remaining_ids, _, _, _, _ = load_remaining_ids_object(
+        storage, remaining_ids_key, locked_batch_size
+    )
+    if remaining_count is not None and len(remaining_ids) != remaining_count:
+        raise ExtractValidationError(f"Thiếu ID tại {remaining_ids_key}")
+    if resume_cp.get("status") != "COMPLETED":
+        seen_ids.update(remaining_ids)
+        return seen_ids, locked_batch_size, None
+
+    log.info("Tiếp tục %s với %d ID đã lưu và %d ID còn lại", entity, len(cached), len(remaining_ids))
+    return seen_ids, locked_batch_size, (cached, remaining_ids, locked_batch_size)
 
 
 def fetch_changed_ids(
@@ -173,40 +172,24 @@ def fetch_changed_ids(
     remaining_ids_key = f"{run_prefix}remaining_ids.json"
     default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
 
-    if (
-        resume_cp is not None
-        and resume_cp.get("status") == "COMPLETED"
-        and storage.exists(changed_ids_key)
-    ):
-        cached_ids, locked_batch_size = _load_changed_ids_object(
-            storage, changed_ids_key, default_batch_size
-        )
-        cached = sorted(cached_ids)
-        remaining_ids, _, _, _, _ = _load_remaining_ids_object(
-            storage, remaining_ids_key, locked_batch_size
-        )
-        log.info(
-            "Resume change_list đã hoàn tất cho %s: đọc lại %d IDs từ %s (batch_size=%d, remaining=%d)",
-            entity,
-            len(cached),
-            storage.build_uri(changed_ids_key),
-            locked_batch_size,
-            len(remaining_ids),
-        )
-        return cached, remaining_ids, locked_batch_size
-
-    if resume_cp is not None and storage.exists(changed_ids_key):
-        seen_ids, locked_batch_size = _load_changed_ids_object(
-            storage, changed_ids_key, default_batch_size
-        )
-    else:
-        seen_ids, locked_batch_size = set(), default_batch_size
+    seen_ids, locked_batch_size, completed_result = restore_change_list_state(
+        resume_cp=resume_cp,
+        storage=storage,
+        changed_ids_key=changed_ids_key,
+        remaining_ids_key=remaining_ids_key,
+        default_batch_size=default_batch_size,
+        entity=entity,
+        log=log,
+    )
+    if completed_result is not None:
+        return completed_result
 
     start_chunk = int(resume_cp.get("chunk_index", 0)) if resume_cp is not None else 0
     resume_page = int(resume_cp.get("last_successful_page", 0)) + 1 if resume_cp is not None else 1
 
     include_adult = bool(incremental_cfg.get("include_adult", False))
     max_pages = incremental_cfg.get("max_pages")
+    pages_fetched = 0
     max_ids_per_run = incremental_cfg.get("max_ids_per_run")
     flush_interval = int(checkpoint_cfg.get("page_flush_interval", 5))
 
@@ -215,9 +198,6 @@ def fetch_changed_ids(
         page = resume_page if chunk_idx == start_chunk else 1
 
         while True:
-            if max_pages is not None and page > max_pages:
-                break
-
             params = {
                 "start_date": chunk_start.strftime("%Y-%m-%d"),
                 "end_date": chunk_end.strftime("%Y-%m-%d"),
@@ -225,22 +205,15 @@ def fetch_changed_ids(
             }
             resp = api_client.get_json(changes_endpoint, params=params, allow_404_soft_delete=False)
             data = validate_changes_page(resp["data"], changes_endpoint)
-
-            for item in data.get("results") or []:
-                if not isinstance(item, dict):
-                    continue
-                if not include_adult and item.get("adult") is True:
-                    continue
-                item_id = item.get("id")
-                if isinstance(item_id, bool) or not isinstance(item_id, int):
-                    continue
-                seen_ids.add(item_id)
+            seen_ids.update(extract_page_ids(data, include_adult))
 
             total_pages = int(data.get("total_pages") or 1)
-            reached_end = page >= total_pages or (max_pages is not None and page >= max_pages)
+            reached_end = page >= total_pages
+            pages_fetched += 1
+            limit_reached = max_pages is not None and pages_fetched >= max_pages
 
-            if page % flush_interval == 0 or reached_end:
-                _save_changed_ids_object(storage, changed_ids_key, seen_ids, locked_batch_size)
+            if page % flush_interval == 0 or reached_end or limit_reached:
+                save_changed_ids_object(storage, changed_ids_key, seen_ids, locked_batch_size)
                 if state_store is not None:
                     next_chunk = chunk_idx + 1 if reached_end else chunk_idx
                     saved_page = 0 if reached_end else page
@@ -256,19 +229,21 @@ def fetch_changed_ids(
                         end_date=window_end_date,
                     )
 
+            if limit_reached and (not reached_end or chunk_idx + 1 < len(date_chunks)):
+                raise ExtractValidationError(
+                    f"Đã đạt max_pages={max_pages} khi còn dữ liệu. Chạy tiếp với --run-id {run_id}."
+                )
             if reached_end:
                 break
             page += 1
 
-    sorted_ids = sorted(seen_ids)
-    remaining_ids = []
-    if max_ids_per_run is not None:
-        limit = int(max_ids_per_run)
-        if len(sorted_ids) > limit:
-            remaining_ids = sorted_ids[limit:]
-            sorted_ids = sorted_ids[:limit]
+    sorted_ids, remaining_ids = split_ids_by_limit(sorted(seen_ids), max_ids_per_run)
 
-    _save_changed_ids_object(storage, changed_ids_key, sorted_ids, locked_batch_size)
+    if remaining_ids:
+        save_remaining_ids_object(
+            storage, remaining_ids_key, remaining_ids, locked_batch_size, window_start_date, window_end_date, run_id
+        )
+    save_changed_ids_object(storage, changed_ids_key, sorted_ids, locked_batch_size, len(remaining_ids))
     if state_store is not None:
         state_store.save_checkpoint(
             run_id=run_id,
@@ -293,7 +268,7 @@ def fetch_changed_ids(
     return sorted_ids, remaining_ids, locked_batch_size
 
 
-def _fetch_one_detail(
+def fetch_one_detail(
     api_client,
     entity,
     detail_endpoint,
@@ -313,157 +288,7 @@ def _fetch_one_detail(
     return item_id, data, False
 
 
-def _upload_verified_part(storage, object_key, records, compression):
-    parquet_bytes, row_count = records_to_parquet_bytes(records, compression=compression)
-    storage.put_bytes(object_key, parquet_bytes, content_type="application/octet-stream")
-    uploaded_bytes = storage.get_bytes(object_key)
-    validate_parquet_bytes(
-        uploaded_bytes,
-        expected_count=row_count,
-        allow_zero_records=True,
-        label=object_key,
-    )
-    return row_count
-
-
-def _write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts):
-    total_records = sum(int(part["record_count"]) for part in manifest_parts)
-    soft_deleted_count = sum(int(part["soft_deleted_count"]) for part in manifest_parts)
-    manifest = {
-        "run_id": str(run_id),
-        "entity": str(entity),
-        "parts": manifest_parts,
-        "total_records": total_records,
-        "soft_deleted_count": soft_deleted_count,
-    }
-    storage.put_json(f"{run_prefix}_SUCCESS", manifest)
-    return total_records, soft_deleted_count
-
-
-def _run_batched_fetch_minio(
-    items,
-    fetch_fn,
-    batch_size,
-    max_concurrency,
-    storage,
-    run_prefix,
-    compression,
-    state_store,
-    run_id,
-    entity,
-    soft_delete_on_404,
-    logger,
-):
-    if not items:
-        return []
-
-    batches = []
-    for batch_index, offset in enumerate(range(0, len(items), batch_size), start=1):
-        object_key = f"{run_prefix}part-{batch_index:05d}.parquet"
-        batches.append((batch_index, object_key, items[offset : offset + batch_size]))
-
-    existing = {}
-    if state_store is not None:
-        state_store.init_extract_batches(
-            run_id,
-            entity,
-            [(batch_idx, obj_key) for batch_idx, obj_key, _ in batches],
-        )
-        existing = state_store.get_extract_batches(run_id, entity)
-
-    manifest_parts = []
-    for batch_index, object_key, batch in batches:
-        batch_state = existing.get(batch_index)
-        if (
-            batch_state is not None
-            and batch_state["status"] == "SUCCESS"
-            and storage.exists(object_key)
-        ):
-            logger.info(
-                "Bỏ qua batch %d (%s) đã SUCCESS trên DB & MinIO",
-                batch_index,
-                object_key,
-            )
-            manifest_parts.append(
-                {
-                    "batch_index": batch_index,
-                    "object_key": object_key,
-                    "record_count": int(batch_state["record_count"]),
-                    "soft_deleted_count": int(batch_state["soft_deleted_count"]),
-                }
-            )
-            continue
-
-        try:
-            batch_records = []
-            soft_deleted_in_batch = 0
-
-            with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
-                futures = {executor.submit(fetch_fn, item): item for item in batch}
-                for future in as_completed(futures):
-                    rec_id, data, is_deleted = future.result()
-                    if rec_id is None and data is None:
-                        continue
-                    if is_deleted and not soft_delete_on_404:
-                        logger.warning(
-                            "Bỏ qua HTTP 404 cho %s id=%s (soft_delete_on_404=false)",
-                            entity,
-                            rec_id,
-                        )
-                        continue
-                    if is_deleted:
-                        soft_deleted_in_batch += 1
-                    batch_records.append(make_record(rec_id, data, run_id, is_deleted=is_deleted))
-
-            row_count = _upload_verified_part(storage, object_key, batch_records, compression)
-
-            if state_store is not None:
-                state_store.upsert_extract_batch_status(
-                    run_id=run_id,
-                    entity=entity,
-                    batch_index=batch_index,
-                    object_key=object_key,
-                    status="SUCCESS",
-                    record_count=row_count,
-                    soft_deleted_count=soft_deleted_in_batch,
-                )
-                state_store.save_checkpoint(
-                    run_id=run_id,
-                    entity=entity,
-                    phase="detail_fetch",
-                    status="IN_PROGRESS",
-                    last_processed_id=max(batch),
-                    parquet_path=storage.build_uri(run_prefix),
-                )
-
-            manifest_parts.append(
-                {
-                    "batch_index": batch_index,
-                    "object_key": object_key,
-                    "record_count": row_count,
-                    "soft_deleted_count": soft_deleted_in_batch,
-                }
-            )
-        except Exception:
-            if state_store is not None:
-                try:
-                    state_store.upsert_extract_batch_status(
-                        run_id=run_id,
-                        entity=entity,
-                        batch_index=batch_index,
-                        object_key=object_key,
-                        status="FAILED",
-                        record_count=0,
-                        soft_deleted_count=0,
-                    )
-                except Exception:
-                    pass
-            raise
-
-    return manifest_parts
-
-
-def _extract_full_refresh(
+def extract_full_refresh(
     entity,
     entity_cfg,
     run_id,
@@ -486,7 +311,7 @@ def _extract_full_refresh(
         state_store.init_extract_batches(run_id, entity, [(1, object_key)])
 
     try:
-        count = _upload_verified_part(storage, object_key, records, compression)
+        count = upload_verified_part(storage, object_key, records, compression)
         manifest_parts = [
             {
                 "batch_index": 1,
@@ -495,7 +320,7 @@ def _extract_full_refresh(
                 "soft_deleted_count": 0,
             }
         ]
-        _write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts)
+        write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts)
 
         run_uri = storage.build_uri(run_prefix)
         if state_store is not None:
@@ -518,19 +343,7 @@ def _extract_full_refresh(
                 end_date=window_end_date,
             )
     except Exception:
-        if state_store is not None:
-            try:
-                state_store.upsert_extract_batch_status(
-                    run_id=run_id,
-                    entity=entity,
-                    batch_index=1,
-                    object_key=object_key,
-                    status="FAILED",
-                    record_count=0,
-                    soft_deleted_count=0,
-                )
-            except Exception:
-                pass
+        mark_extract_batch_failed(state_store, run_id, entity, 1, object_key)
         raise
 
     logger.info("Hoàn tất full_refresh %s | rows=%d | uri=%s", entity, count, run_uri)
@@ -545,7 +358,161 @@ def _extract_full_refresh(
     }
 
 
-def _extract_incremental_changes(
+def prepare_pending_ids(
+    pending_cp, storage, run_prefix, default_batch_size, max_ids_per_run,
+    state_store, entity, run_id, run_date_utc, logger,
+):
+    remaining_ids_key = f"{run_prefix}remaining_ids.json"
+    pending_bucket, pending_key = parse_s3_uri(pending_cp["parquet_path"])
+    if pending_bucket != storage.bucket or not storage.exists(pending_key):
+        raise ExtractValidationError(f"Không đọc được danh sách ID còn lại tại {pending_key}")
+    pending_ids, locked_batch_size, orig_start, orig_end, _ = load_remaining_ids_object(
+        storage, pending_key, default_batch_size
+    )
+    start_date = (
+        parse_utc_date(pending_cp.get("start_date"))
+        or parse_utc_date(orig_start)
+        or parse_utc_date(run_date_utc)
+        or utc_today()
+    )
+    end_date = (
+        parse_utc_date(pending_cp.get("end_date"))
+        or parse_utc_date(orig_end)
+        or start_date
+    )
+    if not pending_ids:
+        raise ExtractValidationError(f"Danh sách ID còn lại rỗng tại {pending_key}")
+    changed_ids, remaining_ids = split_ids_by_limit(pending_ids, max_ids_per_run)
+
+    changed_ids_key = f"{run_prefix}changed_ids.json"
+    if remaining_ids:
+        save_remaining_ids_object(
+            storage, remaining_ids_key, remaining_ids, locked_batch_size, start_date, end_date, run_id
+        )
+    save_changed_ids_object(storage, changed_ids_key, changed_ids, locked_batch_size, len(remaining_ids))
+    state_store.save_checkpoint(
+        run_id=run_id,
+        entity=entity,
+        phase="change_list",
+        status="COMPLETED",
+        chunk_index=0,
+        last_successful_page=0,
+        parquet_path=storage.build_uri(changed_ids_key),
+        start_date=start_date,
+        end_date=end_date,
+    )
+    logger.info(
+        "Extract %s | drain remaining_ids từ run_id=%s | window=%s..%s | selected=%d | remaining=%d",
+        entity,
+        pending_cp.get("run_id"),
+        start_date,
+        end_date,
+        len(changed_ids),
+        len(remaining_ids),
+    )
+    return changed_ids, remaining_ids, locked_batch_size, start_date, end_date
+
+
+def resolve_change_window(change_list_cp, mode, watermark_date, incremental_cfg,
+                           start_date_override, end_date_override, run_date_utc):
+    if (
+        change_list_cp is not None
+        and change_list_cp.get("start_date") is not None
+        and change_list_cp.get("end_date") is not None
+        and start_date_override is None
+        and end_date_override is None
+    ):
+        start_date = parse_utc_date(change_list_cp.get("start_date"))
+        end_date = parse_utc_date(change_list_cp.get("end_date"))
+    else:
+        start_date, end_date = compute_date_window(
+            mode=mode,
+            last_synced_date=watermark_date,
+            incremental_cfg=incremental_cfg,
+            start_date_override=start_date_override,
+            end_date_override=end_date_override,
+            today_utc=run_date_utc,
+        )
+    return start_date, end_date
+
+
+def finish_incremental_checkpoints(
+    state_store, previous_remaining_cp, resume_cps, entity, run_id, start_date,
+    end_date, changed_ids, remaining_ids, remaining_uri, run_uri,
+):
+    if previous_remaining_cp is not None:
+        state_store.save_checkpoint(
+            run_id=previous_remaining_cp["run_id"],
+            entity=entity,
+            phase="remaining_ids",
+            status="COMPLETED",
+            parquet_path=previous_remaining_cp.get("parquet_path"),
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    if remaining_ids:
+        state_store.save_checkpoint(
+            run_id=run_id,
+            entity=entity,
+            phase="remaining_ids",
+            status="IN_PROGRESS",
+            parquet_path=remaining_uri,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    elif (resume_cps or {}).get("remaining_ids", {}).get("status") == "IN_PROGRESS":
+        state_store.save_checkpoint(
+            run_id=run_id,
+            entity=entity,
+            phase="remaining_ids",
+            status="COMPLETED",
+            parquet_path=(resume_cps or {}).get("remaining_ids", {}).get("parquet_path"),
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    state_store.save_checkpoint(
+        run_id=run_id,
+        entity=entity,
+        phase="detail_fetch",
+        status="COMPLETED",
+        last_processed_id=max(changed_ids) if changed_ids else None,
+        parquet_path=run_uri,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+def find_drainable_pending_cp(
+    state_store,
+    entity,
+    run_id,
+    change_list_cp,
+    mode,
+    start_date_override,
+    end_date_override,
+):
+    if (
+        change_list_cp is not None
+        or mode == "full"
+        or start_date_override is not None
+        or end_date_override is not None
+        or state_store is None
+        or not hasattr(state_store, "get_pending_remaining_ids_checkpoint")
+    ):
+        return None
+    pending_cp = state_store.get_pending_remaining_ids_checkpoint(entity)
+    if (
+        pending_cp is not None
+        and pending_cp.get("run_id") != run_id
+        and is_s3_uri(pending_cp.get("parquet_path"))
+    ):
+        return pending_cp
+    return None
+
+
+def extract_incremental_changes(
     entity,
     entity_cfg,
     extract_cfg,
@@ -572,96 +539,31 @@ def _extract_incremental_changes(
     default_batch_size = int(checkpoint_cfg.get("detail_batch_size", 100))
     max_ids_per_run = incremental_cfg.get("max_ids_per_run")
 
-    previous_remaining_cp = None
+    remaining_ids_key = f"{run_prefix}remaining_ids.json"
+    previous_remaining_cp = find_drainable_pending_cp(
+        state_store=state_store,
+        entity=entity,
+        run_id=run_id,
+        change_list_cp=change_list_cp,
+        mode=mode,
+        start_date_override=start_date_override,
+        end_date_override=end_date_override,
+    )
     changed_ids = None
     remaining_ids = []
     locked_batch_size = default_batch_size
 
-    is_new_run_change_list = change_list_cp is None or change_list_cp.get("status") != "COMPLETED"
-    if (
-        is_new_run_change_list
-        and mode != "full"
-        and start_date_override is None
-        and end_date_override is None
-        and state_store is not None
-        and hasattr(state_store, "get_pending_remaining_ids_checkpoint")
-    ):
-        pending_cp = state_store.get_pending_remaining_ids_checkpoint(entity)
-        if (
-            pending_cp is not None
-            and pending_cp.get("run_id") != run_id
-            and is_s3_uri(pending_cp.get("parquet_path"))
-        ):
-            pending_bucket, pending_key = parse_s3_uri(pending_cp["parquet_path"])
-            if pending_bucket == storage.bucket and storage.exists(pending_key):
-                pending_ids, locked_batch_size, orig_start, orig_end, _ = _load_remaining_ids_object(
-                    storage, pending_key, default_batch_size
-                )
-                start_date = (
-                    parse_utc_date(pending_cp.get("start_date"))
-                    or parse_utc_date(orig_start)
-                    or parse_utc_date(run_date_utc)
-                    or utc_today()
-                )
-                end_date = (
-                    parse_utc_date(pending_cp.get("end_date"))
-                    or parse_utc_date(orig_end)
-                    or start_date
-                )
-                if max_ids_per_run is not None:
-                    limit = int(max_ids_per_run)
-                    if len(pending_ids) > limit:
-                        changed_ids = pending_ids[:limit]
-                        remaining_ids = pending_ids[limit:]
-                    else:
-                        changed_ids = pending_ids
-                else:
-                    changed_ids = pending_ids
-
-                changed_ids_key = f"{run_prefix}changed_ids.json"
-                _save_changed_ids_object(storage, changed_ids_key, changed_ids, locked_batch_size)
-                state_store.save_checkpoint(
-                    run_id=run_id,
-                    entity=entity,
-                    phase="change_list",
-                    status="COMPLETED",
-                    chunk_index=0,
-                    last_successful_page=0,
-                    parquet_path=storage.build_uri(changed_ids_key),
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                previous_remaining_cp = pending_cp
-                logger.info(
-                    "Extract %s | drain remaining_ids từ run_id=%s | window=%s..%s | selected=%d | remaining=%d",
-                    entity,
-                    pending_cp.get("run_id"),
-                    start_date,
-                    end_date,
-                    len(changed_ids),
-                    len(remaining_ids),
-                )
+    if previous_remaining_cp is not None:
+        changed_ids, remaining_ids, locked_batch_size, start_date, end_date = prepare_pending_ids(
+            previous_remaining_cp, storage, run_prefix, default_batch_size, max_ids_per_run,
+            state_store, entity, run_id, run_date_utc, logger,
+        )
 
     if changed_ids is None:
-        if (
-            change_list_cp is not None
-            and change_list_cp.get("start_date") is not None
-            and change_list_cp.get("end_date") is not None
-            and start_date_override is None
-            and end_date_override is None
-        ):
-            start_date = parse_utc_date(change_list_cp.get("start_date"))
-            end_date = parse_utc_date(change_list_cp.get("end_date"))
-        else:
-            start_date, end_date = compute_date_window(
-                mode=mode,
-                last_synced_date=watermark_date,
-                incremental_cfg=incremental_cfg,
-                start_date_override=start_date_override,
-                end_date_override=end_date_override,
-                today_utc=run_date_utc,
-            )
-
+        start_date, end_date = resolve_change_window(
+            change_list_cp, mode, watermark_date, incremental_cfg,
+            start_date_override, end_date_override, run_date_utc,
+        )
         date_chunks = split_date_chunks(
             start_date,
             end_date,
@@ -694,24 +596,12 @@ def _extract_incremental_changes(
             window_end_date=end_date,
         )
 
-    remaining_ids_key = f"{run_prefix}remaining_ids.json"
-    if remaining_ids:
-        _save_remaining_ids_object(
-            storage=storage,
-            object_key=remaining_ids_key,
-            ids_iterable=remaining_ids,
-            batch_size=locked_batch_size,
-            window_start_date=start_date,
-            window_end_date=end_date,
-            source_run_id=run_id,
-        )
-
     detail_endpoint = entity_cfg["detail_endpoint"]
     append_to_response = entity_cfg.get("append_to_response")
 
-    manifest_parts = _run_batched_fetch_minio(
+    manifest_parts = run_batched_fetch_minio(
         items=changed_ids,
-        fetch_fn=lambda item_id: _fetch_one_detail(
+        fetch_fn=lambda item_id: fetch_one_detail(
             api_client,
             entity,
             detail_endpoint,
@@ -730,53 +620,15 @@ def _extract_incremental_changes(
         logger=logger,
     )
 
-    total_count, soft_deleted_count = _write_success_manifest(
+    total_count, soft_deleted_count = write_success_manifest(
         storage, run_prefix, run_id, entity, manifest_parts
     )
     run_uri = storage.build_uri(run_prefix)
 
     if state_store is not None:
-        if previous_remaining_cp is not None:
-            state_store.save_checkpoint(
-                run_id=previous_remaining_cp["run_id"],
-                entity=entity,
-                phase="remaining_ids",
-                status="COMPLETED",
-                parquet_path=previous_remaining_cp.get("parquet_path"),
-                start_date=start_date,
-                end_date=end_date,
-            )
-
-        if remaining_ids:
-            state_store.save_checkpoint(
-                run_id=run_id,
-                entity=entity,
-                phase="remaining_ids",
-                status="IN_PROGRESS",
-                parquet_path=storage.build_uri(remaining_ids_key),
-                start_date=start_date,
-                end_date=end_date,
-            )
-        elif (resume_cps or {}).get("remaining_ids", {}).get("status") == "IN_PROGRESS":
-            state_store.save_checkpoint(
-                run_id=run_id,
-                entity=entity,
-                phase="remaining_ids",
-                status="COMPLETED",
-                parquet_path=(resume_cps or {}).get("remaining_ids", {}).get("parquet_path"),
-                start_date=start_date,
-                end_date=end_date,
-            )
-
-        state_store.save_checkpoint(
-            run_id=run_id,
-            entity=entity,
-            phase="detail_fetch",
-            status="COMPLETED",
-            last_processed_id=max(changed_ids) if changed_ids else None,
-            parquet_path=run_uri,
-            start_date=start_date,
-            end_date=end_date,
+        finish_incremental_checkpoints(
+            state_store, previous_remaining_cp, resume_cps, entity, run_id, start_date,
+            end_date, changed_ids, remaining_ids, storage.build_uri(remaining_ids_key), run_uri,
         )
 
     logger.info(
@@ -824,18 +676,18 @@ def extract_entity(
     compression = storage_cfg.get("compression", "snappy")
 
     normalized_run_date = (parse_utc_date(run_date_utc) or utc_today()).isoformat()
-    run_prefix = _run_prefix(entity, run_id)
+    prefix = run_prefix(entity, run_id)
 
     strategy = entity_cfg["strategy"]
     default_end = parse_utc_date(end_date_override) or parse_utc_date(normalized_run_date) or utc_today()
 
     if strategy == "full":
-        return _extract_full_refresh(
+        return extract_full_refresh(
             entity=entity,
             entity_cfg=entity_cfg,
             run_id=run_id,
             storage=storage,
-            run_prefix=run_prefix,
+            run_prefix=prefix,
             compression=compression,
             api_client=api_client,
             state_store=state_store,
@@ -843,7 +695,7 @@ def extract_entity(
             logger=log,
         )
     if strategy == "incremental":
-        return _extract_incremental_changes(
+        return extract_incremental_changes(
             entity=entity,
             entity_cfg=entity_cfg,
             extract_cfg=extract_cfg,
@@ -851,7 +703,7 @@ def extract_entity(
             run_id=run_id,
             run_date_utc=normalized_run_date,
             storage=storage,
-            run_prefix=run_prefix,
+            run_prefix=prefix,
             compression=compression,
             api_client=api_client,
             state_store=state_store,

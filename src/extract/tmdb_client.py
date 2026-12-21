@@ -54,7 +54,7 @@ def compute_backoff_delay(attempt, base_delay, max_delay, jitter=True):
     return delay
 
 
-def _parse_retry_after(header_value):
+def parse_retry_after(header_value):
     if header_value is None:
         return None
     try:
@@ -88,7 +88,7 @@ class TMDBApiClient:
         self._sessions = []
         self._sessions_lock = threading.Lock()
 
-    def _get_session(self):
+    def get_session(self):
         session = getattr(self._local, "session", None)
         if session is None:
             session = requests.Session()
@@ -119,9 +119,50 @@ class TMDBApiClient:
         self.close()
         return False
 
+    def compute_429_delay(self, attempt, retry_after_header):
+        retry_after = parse_retry_after(retry_after_header)
+        if retry_after is not None:
+            return retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
+        return compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
+
+    def handle_retryable_status(self, endpoint, status, attempt, headers):
+        if attempt >= self.max_retries:
+            raise TMDBApiError(
+                f"TMDB trả về HTTP {status} sau {attempt} lần retry tại {endpoint}"
+            )
+        if status == 429:
+            sleep_sec = self.compute_429_delay(attempt, headers.get("Retry-After"))
+            self.rate_limiter.backoff(sleep_sec)
+            self.logger.warning(
+                "HTTP 429 tại %s (lần %d/%d), tạm dừng toàn bộ thread %.2fs",
+                endpoint,
+                attempt + 1,
+                self.max_retries,
+                sleep_sec,
+            )
+            return
+        sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
+        self.logger.warning(
+            "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
+            status,
+            endpoint,
+            attempt + 1,
+            self.max_retries,
+            sleep_sec,
+        )
+        time.sleep(sleep_sec)
+
+    def parse_json_response(self, res, endpoint):
+        try:
+            data = res.json()
+        except ValueError as exc:
+            raise ExtractValidationError(f"JSON không hợp lệ tại {endpoint}: {exc}") from exc
+        validate_json_object(data, endpoint)
+        return {"not_found": False, "status_code": res.status_code, "data": data}
+
     def get_json(self, endpoint, params=None, allow_404_soft_delete=False):
         url = f"{self.base_url}{endpoint}"
-        session = self._get_session()
+        session = self.get_session()
 
         for attempt in range(self.max_retries + 1):
             self.rate_limiter.acquire()
@@ -154,48 +195,12 @@ class TMDBApiClient:
                 raise TMDBApiError(f"Không tìm thấy endpoint (HTTP 404): {endpoint}")
 
             if status in self.retry_statuses:
-                if attempt >= self.max_retries:
-                    raise TMDBApiError(
-                        f"TMDB trả về HTTP {status} sau {attempt} lần retry tại {endpoint}"
-                    )
-                if status == 429:
-                    retry_after = _parse_retry_after(res.headers.get("Retry-After"))
-                    if retry_after is not None:
-                        sleep_sec = retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
-                    else:
-                        sleep_sec = compute_backoff_delay(
-                            attempt, self.base_delay, self.max_delay, self.jitter
-                        )
-                    self.rate_limiter.backoff(sleep_sec)
-                    self.logger.warning(
-                        "HTTP 429 tại %s (lần %d/%d), tạm dừng toàn bộ thread %.2fs",
-                        endpoint,
-                        attempt + 1,
-                        self.max_retries,
-                        sleep_sec,
-                    )
-                    continue
-                sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
-                self.logger.warning(
-                    "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
-                    status,
-                    endpoint,
-                    attempt + 1,
-                    self.max_retries,
-                    sleep_sec,
-                )
-                time.sleep(sleep_sec)
+                self.handle_retryable_status(endpoint, status, attempt, res.headers)
                 continue
 
             if status != 200:
                 raise TMDBApiError(f"TMDB trả về HTTP {status} không hỗ trợ retry tại {endpoint}")
 
-            try:
-                data = res.json()
-            except ValueError as exc:
-                raise ExtractValidationError(f"JSON không hợp lệ tại {endpoint}: {exc}") from exc
-
-            validate_json_object(data, endpoint)
-            return {"not_found": False, "status_code": status, "data": data}
+            return self.parse_json_response(res, endpoint)
 
         raise TMDBApiError(f"Không thể gọi {endpoint} sau {self.max_retries} lần retry")

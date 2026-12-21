@@ -36,7 +36,7 @@ def make_record(record_id, payload_dict, batch_id, is_deleted=False, extracted_a
     }
 
 
-def _records_to_table(records):
+def records_to_table(records):
     columns = {
         "id": [
             int(r["id"]) if r["id"] is not None and not isinstance(r["id"], bool) else None
@@ -51,7 +51,7 @@ def _records_to_table(records):
 
 
 def records_to_parquet_bytes(records, compression="snappy"):
-    table = _records_to_table(records)
+    table = records_to_table(records)
     buffer = io.BytesIO()
     pq.write_table(table, buffer, compression=compression)
     return buffer.getvalue(), table.num_rows
