@@ -14,7 +14,7 @@ from src.config.settings import (
     load_ingestion_config,
     validate_config,
 )
-from src.extract.tmdb_client import TMDBApiClient
+from src.extract.api_client import TMDBApiClient
 from src.load.connections import (
     RETRYABLE_DB_ERRORS,
     compute_backoff_delay,

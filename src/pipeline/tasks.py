@@ -10,7 +10,7 @@ from src.config.settings import (
     TMDB_BASE_URL,
     load_ingestion_config,
 )
-from src.extract.tmdb_client import TMDBApiClient
+from src.extract.api_client import TMDBApiClient
 from src.extract.extractor import (
     extract_entity,
     parse_utc_date,
@@ -18,7 +18,7 @@ from src.extract.extractor import (
 )
 from src.extract.minio_writer import load_remaining_ids_object
 from src.load.connections import get_connection, init_metadata_and_targets, run_transaction_with_retry
-from src.load.bronze_loader import load_parquet_to_target
+from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger
 from src.common.minio_client import MinioStorage, is_s3_uri, parse_s3_uri
 from src.load.state_store import StateStore
