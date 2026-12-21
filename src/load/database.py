@@ -1,9 +1,11 @@
+import hashlib
 from pathlib import Path
 import random
 import re
 import time
 
 import psycopg2
+from psycopg2 import extensions as pg_extensions
 from psycopg2 import sql
 
 from src.config.settings import (
@@ -168,3 +170,51 @@ def run_migration_sql(
     with conn.cursor() as cur:
         cur.execute(query)
     conn.commit()
+
+
+def compute_entity_lock_key(pipeline_name, entity):
+    raw = f"{str(pipeline_name).strip()}:{str(entity).strip()}".encode("utf-8")
+    digest = hashlib.sha256(raw).digest()[:8]
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def is_connection_alive(conn):
+    if conn is None or getattr(conn, "closed", 0) != 0:
+        return False
+    try:
+        if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
+            conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        conn.commit()
+        return True
+    except RETRYABLE_DB_ERRORS:
+        return False
+
+
+def try_acquire_entity_lock(conn, pipeline_name, entity):
+    lock_key = compute_entity_lock_key(pipeline_name, entity)
+    if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
+        conn.rollback()
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+        row = cur.fetchone()
+    conn.commit()
+    return bool(row and row[0])
+
+
+def release_entity_lock(conn, pipeline_name, entity):
+    if conn is None or getattr(conn, "closed", 0) != 0:
+        return False
+    lock_key = compute_entity_lock_key(pipeline_name, entity)
+    try:
+        if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
+            conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+            row = cur.fetchone()
+        conn.commit()
+        return bool(row and row[0])
+    except RETRYABLE_DB_ERRORS:
+        return False
