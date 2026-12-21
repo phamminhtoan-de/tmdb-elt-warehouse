@@ -1,6 +1,5 @@
 import hashlib
 from pathlib import Path
-import random
 import re
 import time
 
@@ -8,6 +7,7 @@ import psycopg2
 from psycopg2 import extensions as pg_extensions
 from psycopg2 import sql
 
+from src.common.retry import compute_backoff_delay, parse_retry_config
 from src.config.settings import (
     DB_HOST,
     DB_NAME,
@@ -25,24 +25,7 @@ RETRYABLE_DB_ERRORS = (
 )
 
 
-def compute_backoff_delay(attempt, base_delay=1.0, max_delay=15.0, jitter=True):
-    delay = min(float(max_delay), float(base_delay) * (2 ** attempt))
-    if jitter:
-        return random.uniform(delay * 0.5, delay)
-    return delay
-
-
-def parse_retry_config(retry_config):
-    cfg = retry_config or {}
-    return (
-        int(cfg.get("max_retries", 3)),
-        float(cfg.get("base_delay_seconds", 1.0)),
-        float(cfg.get("max_delay_seconds", 15.0)),
-        bool(cfg.get("jitter", True)),
-    )
-
-
-def run_with_db_retry(fn, retry_config=None, logger=None):
+def _run_with_retry(fn, retry_config, logger, error_msg, warn_msg):
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
@@ -51,17 +34,21 @@ def run_with_db_retry(fn, retry_config=None, logger=None):
             return fn()
         except RETRYABLE_DB_ERRORS as exc:
             if attempt >= max_retries:
-                log.error("Hết số lần retry database (%d/%d): %s", attempt, max_retries, exc)
+                log.error(error_msg, attempt, max_retries, exc)
                 raise
             sleep_sec = compute_backoff_delay(attempt, base_delay, max_delay, jitter)
-            log.warning(
-                "Lỗi kết nối database tạm thời (lần %d/%d), thử lại sau %.2fs: %s",
-                attempt + 1,
-                max_retries,
-                sleep_sec,
-                exc,
-            )
+            log.warning(warn_msg, attempt + 1, max_retries, sleep_sec, exc)
             time.sleep(sleep_sec)
+
+
+def run_with_db_retry(fn, retry_config=None, logger=None):
+    return _run_with_retry(
+        fn,
+        retry_config=retry_config,
+        logger=logger,
+        error_msg="Hết số lần retry database (%d/%d): %s",
+        warn_msg="Lỗi kết nối database tạm thời (lần %d/%d), thử lại sau %.2fs: %s",
+    )
 
 
 def get_connection(retry_config=None, logger=None):
@@ -92,38 +79,27 @@ def get_connection(retry_config=None, logger=None):
 
 
 def run_transaction_with_retry(fn, retry_config=None, logger=None):
-    max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
-    for attempt in range(max_retries + 1):
+    def attempt_tx():
         conn = None
         try:
             conn = get_connection(retry_config=retry_config, logger=log)
             return fn(conn)
-        except RETRYABLE_DB_ERRORS as exc:
-            if attempt >= max_retries:
-                log.error(
-                    "Hết số lần retry transaction database (%d/%d): %s",
-                    attempt,
-                    max_retries,
-                    exc,
-                )
-                raise
-            sleep_sec = compute_backoff_delay(attempt, base_delay, max_delay, jitter)
-            log.warning(
-                "Mất kết nối database giữa transaction (lần %d/%d), mở connection mới sau %.2fs: %s",
-                attempt + 1,
-                max_retries,
-                sleep_sec,
-                exc,
-            )
-            time.sleep(sleep_sec)
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
+
+    return _run_with_retry(
+        attempt_tx,
+        retry_config=retry_config,
+        logger=log,
+        error_msg="Hết số lần retry transaction database (%d/%d): %s",
+        warn_msg="Mất kết nối database giữa transaction (lần %d/%d), mở connection mới sau %.2fs: %s",
+    )
 
 
 def validate_identifier(name):
@@ -208,26 +184,25 @@ def is_connection_alive(conn):
         return False
 
 
-def try_acquire_entity_lock(conn, pipeline_name, entity):
+def _exec_advisory_lock(conn, fn_name, pipeline_name, entity):
     lock_key = compute_entity_lock_key(pipeline_name, entity)
+    query = sql.SQL("SELECT {fn}(%s)").format(fn=sql.Identifier(fn_name))
     reset_failed_transaction(conn)
     with conn.cursor() as cur:
-        cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+        cur.execute(query, (lock_key,))
         row = cur.fetchone()
     conn.commit()
     return bool(row and row[0])
 
 
+def try_acquire_entity_lock(conn, pipeline_name, entity):
+    return _exec_advisory_lock(conn, "pg_try_advisory_lock", pipeline_name, entity)
+
+
 def release_entity_lock(conn, pipeline_name, entity):
     if is_conn_closed(conn):
         return False
-    lock_key = compute_entity_lock_key(pipeline_name, entity)
     try:
-        reset_failed_transaction(conn)
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
-            row = cur.fetchone()
-        conn.commit()
-        return bool(row and row[0])
+        return _exec_advisory_lock(conn, "pg_advisory_unlock", pipeline_name, entity)
     except RETRYABLE_DB_ERRORS:
         return False

@@ -1,6 +1,6 @@
 from psycopg2 import sql
 
-VALID_PHASES = {"change_list", "detail_fetch", "remaining_ids"}
+VALID_PHASES = {"full_ids", "change_list", "detail_fetch"}
 VALID_CHECKPOINT_STATUSES = {"IN_PROGRESS", "COMPLETED", "FAILED"}
 VALID_BATCH_STATUSES = {"PENDING", "RUNNING", "SUCCESS", "FAILED"}
 VALID_EXTRACT_BATCH_STATUSES = {"PENDING", "SUCCESS", "FAILED"}
@@ -43,6 +43,16 @@ class StateStore:
         self.conn.commit()
         return rowcount
 
+    def _fetch_one(self, query, params=()):
+        with self.conn.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchone()
+
+    def _fetch_all(self, query, params=()):
+        with self.conn.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchall()
+
     def get_watermark(self, entity):
         query = sql.SQL(
             """
@@ -52,9 +62,7 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        with self.conn.cursor() as cur:
-            cur.execute(query, (entity,))
-            row = cur.fetchone()
+        row = self._fetch_one(query, (entity,))
         return row[0] if row else None
 
     def update_watermark(self, entity, sync_date, run_id, cur=None):
@@ -82,7 +90,6 @@ class StateStore:
         if not run_ids:
             return set()
         with self.conn.cursor() as cur:
-            # A preview must also work before the first schema initialization.
             cur.execute("SELECT to_regclass(%s)", (f'"{self.metadata_schema}".ingestion_batches',))
             if cur.fetchone()[0] is None:
                 return set()
@@ -190,26 +197,23 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        with self.conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    run_id,
-                    entity,
-                    phase,
-                    int(chunk_index),
-                    int(last_successful_page),
-                    int(last_processed_id) if last_processed_id is not None else None,
-                    str(parquet_path) if parquet_path is not None else None,
-                    start_date,
-                    end_date,
-                    status,
-                ),
-            )
-        self.conn.commit()
+        self.execute_write(
+            query,
+            (
+                run_id,
+                entity,
+                phase,
+                int(chunk_index),
+                int(last_successful_page),
+                int(last_processed_id) if last_processed_id is not None else None,
+                str(parquet_path) if parquet_path is not None else None,
+                start_date,
+                end_date,
+                status,
+            ),
+        )
 
     def reset_run(self, run_id, entity):
-        """Xoá checkpoint và extract_batches của (run_id, entity) để extract lại từ đầu (--force)."""
         with self.conn.cursor() as cur:
             for table in ("pipeline_checkpoints", "extract_batches"):
                 cur.execute(
@@ -230,9 +234,7 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        with self.conn.cursor() as cur:
-            cur.execute(query, (run_id, entity, phase))
-            return checkpoint_row_to_dict(cur.fetchone())
+        return checkpoint_row_to_dict(self._fetch_one(query, (run_id, entity, phase)))
 
     def get_entity_checkpoints(self, run_id, entity):
         query = sql.SQL(
@@ -243,67 +245,28 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        with self.conn.cursor() as cur:
-            cur.execute(query, (run_id, entity))
-            rows = cur.fetchall()
+        rows = self._fetch_all(query, (run_id, entity))
 
         return {row[2]: checkpoint_row_to_dict(row) for row in rows}
 
-    def get_pending_remaining_ids_checkpoint(self, entity):
+    def latest_full(self, entity):
         query = sql.SQL(
-            f"""
-            SELECT {_CHECKPOINT_SELECT_SQL}
-            FROM {{schema}}.pipeline_checkpoints
-            WHERE entity = %s AND phase = 'remaining_ids' AND status = 'IN_PROGRESS'
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """
-        ).format(schema=sql.Identifier(self.metadata_schema))
+            f"SELECT {_CHECKPOINT_SELECT_SQL} FROM {{}}.pipeline_checkpoints "
+            "WHERE entity = %s AND phase = 'full_ids' ORDER BY updated_at DESC LIMIT 1"
+        ).format(sql.Identifier(self.metadata_schema))
+        return checkpoint_row_to_dict(self._fetch_one(query, (entity,)))
 
-        with self.conn.cursor() as cur:
-            cur.execute(query, (entity,))
-            return checkpoint_row_to_dict(cur.fetchone())
-
-    def get_pending_load_checkpoints(self, entities=None):
-        entity_list = [str(e) for e in entities] if entities else []
-        entity_filter = (
-            sql.SQL("\n                  AND c.entity = ANY(%s)")
-            if entity_list
-            else sql.SQL("")
-        )
-        query = sql.SQL(
-            """
-                SELECT c.run_id, c.entity, c.parquet_path, c.start_date, c.end_date, c.updated_at
-                FROM {schema}.pipeline_checkpoints AS c
-                LEFT JOIN {schema}.ingestion_batches AS b
-                  ON b.batch_id = c.run_id AND b.entity = c.entity
-                WHERE c.phase = 'detail_fetch'
-                  AND c.status = 'COMPLETED'
-                  AND LEFT(c.parquet_path, 5) = 's3://'
-                  AND COALESCE(b.status, '') <> 'SUCCESS'{entity_filter}
-                ORDER BY c.end_date ASC NULLS LAST, c.updated_at ASC, c.run_id ASC
-            """
-        ).format(
-            schema=sql.Identifier(self.metadata_schema),
-            entity_filter=entity_filter,
-        )
-        params = (entity_list,) if entity_list else ()
-
-        with self.conn.cursor() as cur:
-            cur.execute(query, params)
-            rows = cur.fetchall()
-
-        return [
-            {
-                "run_id": row[0],
-                "entity": row[1],
-                "parquet_path": row[2],
-                "start_date": row[3],
-                "end_date": row[4],
-                "updated_at": row[5],
-            }
-            for row in rows
-        ]
+    def pending_full_runs(self, entity, index_uri):
+        query = sql.SQL("""
+            SELECT f.run_id FROM {schema}.pipeline_checkpoints f
+            JOIN {schema}.pipeline_checkpoints d USING (entity, run_id)
+            LEFT JOIN {schema}.ingestion_batches b ON b.entity=f.entity AND b.batch_id=f.run_id
+            WHERE f.entity=%s AND f.phase='full_ids' AND f.parquet_path=%s
+              AND d.phase='detail_fetch' AND d.status='COMPLETED'
+              AND COALESCE(b.status,'') <> 'SUCCESS'
+            ORDER BY f.chunk_index, f.run_id
+        """).format(schema=sql.Identifier(self.metadata_schema))
+        return [row[0] for row in self._fetch_all(query, (entity, index_uri))]
 
     def init_extract_batches(self, run_id, entity, batches):
         if not batches:
@@ -341,9 +304,7 @@ class StateStore:
             ORDER BY batch_index ASC
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
-        with self.conn.cursor() as cur:
-            cur.execute(query, (str(run_id), str(entity)))
-            rows = cur.fetchall()
+        rows = self._fetch_all(query, (str(run_id), str(entity)))
 
         return {
             int(row[0]): {
@@ -389,17 +350,15 @@ class StateStore:
                 updated_at = NOW()
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
-        with self.conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    str(run_id),
-                    str(entity),
-                    int(batch_index),
-                    str(object_key),
-                    int(record_count),
-                    int(soft_deleted_count),
-                    status,
-                ),
-            )
-        self.conn.commit()
+        self.execute_write(
+            query,
+            (
+                str(run_id),
+                str(entity),
+                int(batch_index),
+                str(object_key),
+                int(record_count),
+                int(soft_deleted_count),
+                status,
+            ),
+        )

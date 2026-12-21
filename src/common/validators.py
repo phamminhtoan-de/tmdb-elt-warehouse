@@ -2,6 +2,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.common.minio_client import parse_s3_uri
+from src.common.parquet import PARQUET_SCHEMA
 
 
 class ExtractValidationError(Exception):
@@ -16,7 +17,7 @@ class LoadValidationError(Exception):
     pass
 
 
-EXPECTED_COLUMNS = ["id", "payload", "is_deleted", "batch_id", "extracted_at"]
+EXPECTED_COLUMNS = list(PARQUET_SCHEMA.names)
 REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "people")
 
 
@@ -73,12 +74,15 @@ def validate_genres_response(data, response_key, endpoint):
     return genres
 
 
-def validate_detail_record(data, entity, endpoint):
-    return validate_json_object(data, endpoint)
-
-
 def is_string_type(arrow_type):
     return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
+
+
+_ARROW_TYPE_CHECKERS = {
+    pa.int64(): (pa.types.is_int64, "int64"),
+    pa.string(): (is_string_type, "string"),
+    pa.bool_(): (pa.types.is_boolean, "bool"),
+}
 
 
 def validate_parquet_table(table, expected_count=None, allow_zero_records=True, label="parquet"):
@@ -89,16 +93,10 @@ def validate_parquet_table(table, expected_count=None, allow_zero_records=True, 
         )
 
     schema = table.schema
-    if not pa.types.is_int64(schema.field("id").type):
-        raise ParquetValidationError(f"Cột 'id' phải là int64 tại {label}")
-    if not is_string_type(schema.field("payload").type):
-        raise ParquetValidationError(f"Cột 'payload' phải là string tại {label}")
-    if not pa.types.is_boolean(schema.field("is_deleted").type):
-        raise ParquetValidationError(f"Cột 'is_deleted' phải là bool tại {label}")
-    if not is_string_type(schema.field("batch_id").type):
-        raise ParquetValidationError(f"Cột 'batch_id' phải là string tại {label}")
-    if not is_string_type(schema.field("extracted_at").type):
-        raise ParquetValidationError(f"Cột 'extracted_at' phải là string tại {label}")
+    for field in PARQUET_SCHEMA:
+        checker, type_label = _ARROW_TYPE_CHECKERS[field.type]
+        if not checker(schema.field(field.name).type):
+            raise ParquetValidationError(f"Cột '{field.name}' phải là {type_label} tại {label}")
 
     num_rows = table.num_rows
     if expected_count is not None and num_rows != expected_count:

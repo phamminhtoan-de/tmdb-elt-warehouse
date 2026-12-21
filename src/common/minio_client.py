@@ -62,14 +62,7 @@ class MinioStorage:
     def build_uri(self, key_or_prefix):
         return f"s3://{self.bucket}/{str(key_or_prefix).lstrip('/')}"
 
-    def ensure_bucket(self, retention_days=None, prefix=""):
-        if not self.client.bucket_exists(self.bucket):
-            self.client.make_bucket(self.bucket)
-
-        if retention_days is None or int(retention_days) <= 0:
-            return
-
-        target_days = int(retention_days)
+    def _sync_lifecycle_rule(self, target_days, prefix=""):
         normalized_prefix = str(prefix or "").lstrip("/")
         target_rule_id = (
             "expire-raw-objects"
@@ -108,6 +101,15 @@ class MinioStorage:
         )
         self.client.set_bucket_lifecycle(self.bucket, LifecycleConfig(updated_rules))
 
+    def ensure_bucket(self, retention_days=None, prefix=""):
+        if not self.client.bucket_exists(self.bucket):
+            self.client.make_bucket(self.bucket)
+
+        if retention_days is None or int(retention_days) <= 0:
+            return
+
+        self._sync_lifecycle_rule(int(retention_days), prefix=prefix)
+
     def put_bytes(self, object_key, data, content_type="application/octet-stream"):
         payload = bytes(data)
         self.client.put_object(
@@ -141,8 +143,12 @@ class MinioStorage:
     def remove(self, object_key):
         self.client.remove_object(self.bucket, str(object_key).lstrip("/"))
 
+    def list_keys(self, prefix):
+        return (obj.object_name for obj in self.client.list_objects(
+            self.bucket, prefix=prefix.lstrip("/"), recursive=True
+        ))
+
     def list_success_markers(self, prefix):
-        """Trả về [(object_key, last_modified_utc)] của mọi marker `_SUCCESS` dưới prefix."""
         found = []
         for obj in self.client.list_objects(
             self.bucket, prefix=str(prefix).lstrip("/"), recursive=True

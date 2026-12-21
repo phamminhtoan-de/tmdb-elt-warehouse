@@ -5,6 +5,7 @@ import time
 import requests
 
 from src.logger import get_ingestion_logger
+from src.common.retry import compute_backoff_delay
 from src.common.validators import (
     ExtractValidationError,
     validate_json_object,
@@ -45,13 +46,6 @@ class RateLimiter:
             target = time.monotonic() + delay
             if target > self._next_allowed:
                 self._next_allowed = target
-
-
-def compute_backoff_delay(attempt, base_delay, max_delay, jitter=True):
-    delay = min(float(max_delay), float(base_delay) * (2 ** attempt))
-    if jitter:
-        return random.uniform(delay * 0.5, delay)
-    return delay
 
 
 def parse_retry_after(header_value):
@@ -125,6 +119,28 @@ class TMDBApiClient:
             return retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
         return compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
 
+    def _sleep_before_retry(self, attempt, endpoint, status=None, exc=None):
+        sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
+        if exc is not None:
+            self.logger.warning(
+                "Lỗi kết nối/timeout tại %s (lần %d/%d), thử lại sau %.2fs: %s",
+                endpoint,
+                attempt + 1,
+                self.max_retries,
+                sleep_sec,
+                exc,
+            )
+        else:
+            self.logger.warning(
+                "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
+                status,
+                endpoint,
+                attempt + 1,
+                self.max_retries,
+                sleep_sec,
+            )
+        time.sleep(sleep_sec)
+
     def handle_retryable_status(self, endpoint, status, attempt, headers):
         if attempt >= self.max_retries:
             raise TMDBApiError(
@@ -141,16 +157,7 @@ class TMDBApiClient:
                 sleep_sec,
             )
             return
-        sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
-        self.logger.warning(
-            "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
-            status,
-            endpoint,
-            attempt + 1,
-            self.max_retries,
-            sleep_sec,
-        )
-        time.sleep(sleep_sec)
+        self._sleep_before_retry(attempt, endpoint, status=status)
 
     def parse_json_response(self, res, endpoint):
         try:
@@ -171,16 +178,7 @@ class TMDBApiClient:
             except (requests.ConnectionError, requests.Timeout) as exc:
                 if attempt >= self.max_retries:
                     raise TMDBApiError(f"Lỗi mạng sau {attempt} lần retry tại {endpoint}: {exc}") from exc
-                sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
-                self.logger.warning(
-                    "Lỗi kết nối/timeout tại %s (lần %d/%d), thử lại sau %.2fs: %s",
-                    endpoint,
-                    attempt + 1,
-                    self.max_retries,
-                    sleep_sec,
-                    exc,
-                )
-                time.sleep(sleep_sec)
+                self._sleep_before_retry(attempt, endpoint, exc=exc)
                 continue
 
             status = res.status_code

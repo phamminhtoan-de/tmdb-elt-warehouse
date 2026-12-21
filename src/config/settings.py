@@ -61,10 +61,10 @@ def require_dict_section(mapping, key, message):
 
 
 def validate_extract_config(extract_cfg):
-    default_mode = extract_cfg.get("default_mode", "incremental")
+    default_mode = extract_cfg.get("default_mode")
     if default_mode not in VALID_EXTRACT_MODES:
         raise ValueError(
-            f"Cấu hình 'extract.default_mode' không hợp lệ: {default_mode!r}"
+            f"Cấu hình 'extract.default_mode' bắt buộc và không hợp lệ: {default_mode!r}"
         )
 
     api_cfg = extract_cfg.get("api") or {}
@@ -82,9 +82,6 @@ def validate_extract_config(extract_cfg):
         require_int(retention_days, "extract.storage.retention_days", min_value=1)
 
     inc_cfg = extract_cfg.get("incremental") or {}
-    for key in ("max_pages", "max_ids_per_run"):
-        if inc_cfg.get(key) is not None:
-            require_int(inc_cfg[key], f"extract.incremental.{key}", min_value=1)
     require_int(
         inc_cfg.get("lookback_days", 1),
         "extract.incremental.lookback_days",
