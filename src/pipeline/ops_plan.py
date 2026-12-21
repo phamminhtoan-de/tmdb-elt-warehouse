@@ -41,36 +41,32 @@ def _run_id(value, name="run_id"):
     return text
 
 
-def build_plan(params, valid_entities, stamp, run_date):
-    source = params.get("source", "api")
-    stop = params.get("stop_after", "gold")
-    policy = params.get("update_watermark", "auto")
-    if source not in ("api", "parquet") or stop not in ("extract", "bronze", "silver", "gold"):
-        raise PlanError("source hoặc stop_after không hợp lệ")
-    if policy not in ("auto", "yes", "no"):
-        raise PlanError("update_watermark phải là auto, yes hoặc no")
-    plan = {
-        "source": source, "stop_after": stop,
-        "entities": _entities(params.get("entities", valid_entities), valid_entities),
-        "update_watermark": policy == "yes", "dry_run": False,
-    }
-    if source == "api":
-        mode = params.get("mode", "incremental")
-        if mode not in VALID_MODES:
-            raise PlanError("mode không hợp lệ")
-        start = _date(params.get("start_date"), "start_date")
-        end = _date(params.get("end_date"), "end_date")
-        if start and start > (end or date.fromisoformat(run_date)):
-            raise PlanError("start_date phải <= end_date")
-        if policy == "auto":
-            plan["update_watermark"] = mode == "incremental" and not (start or end)
-        plan.update(
-            mode=mode, start_date=start and start.isoformat(), end_date=end and end.isoformat(),
-            run_date=run_date, force=bool(params.get("force")),
-            run_id=_run_id(params.get("run_id") or f"tmdb_{stamp}"),
-        )
-        return plan
+def _build_api_plan(params, plan, policy, stamp, run_date):
+    mode = params.get("mode")
+    if mode not in VALID_MODES:
+        raise PlanError("mode bắt buộc là 'incremental' hoặc 'full'")
+    start = _date(params.get("start_date"), "start_date")
+    end = _date(params.get("end_date"), "end_date")
+    if start and start > (end or date.fromisoformat(run_date)):
+        raise PlanError("start_date phải <= end_date")
+    if mode == "full":
+        if start or end:
+            raise PlanError("Full dùng Daily ID Exports. Chọn incremental để backfill theo ngày.")
+        plan["update_watermark"] = False
+    elif policy == "auto":
+        plan["update_watermark"] = not (start or end)
+    run_id = _run_id(params.get("run_id") or f"tmdb_{stamp}")
+    if mode == "full" and params.get("force") and params.get("run_id"):
+        run_id = f"{run_id}_{stamp}"
+    plan.update(
+        mode=mode, start_date=start and start.isoformat(), end_date=end and end.isoformat(),
+        run_date=run_date, force=bool(params.get("force")),
+        run_id=run_id,
+    )
+    return plan
 
+
+def _build_parquet_plan(params, plan, policy, stop):
     if stop == "extract":
         raise PlanError("Parquet không hỗ trợ stop_after=extract")
     scope = params.get("scope", "pending_only")
@@ -95,6 +91,24 @@ def build_plan(params, valid_entities, stamp, run_date):
                 from_date=start and start.isoformat(), to_date=end and end.isoformat(),
                 synced_date=synced and synced.isoformat())
     return plan
+
+
+def build_plan(params, valid_entities, stamp, run_date):
+    source = params.get("source", "api")
+    stop = params.get("stop_after", "gold")
+    policy = params.get("update_watermark", "auto")
+    if source not in ("api", "parquet") or stop not in ("extract", "bronze", "silver", "gold"):
+        raise PlanError("source hoặc stop_after không hợp lệ")
+    if policy not in ("auto", "yes", "no"):
+        raise PlanError("update_watermark phải là auto, yes hoặc no")
+    plan = {
+        "source": source, "stop_after": stop,
+        "entities": _entities(params.get("entities", valid_entities), valid_entities),
+        "update_watermark": policy == "yes", "dry_run": False,
+    }
+    if source == "api":
+        return _build_api_plan(params, plan, policy, stamp, run_date)
+    return _build_parquet_plan(params, plan, policy, stop)
 
 
 def bronze_inputs(plan, outputs):

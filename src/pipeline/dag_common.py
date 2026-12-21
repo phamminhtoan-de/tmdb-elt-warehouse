@@ -1,12 +1,6 @@
-"""Hằng số và helper dùng chung cho DAG TMDB."""
-
 from datetime import timedelta
 import logging
-from pathlib import Path
 
-import yaml
-
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "ingestion.yaml"
 PIPELINE_PYTHON = "/opt/venvs/pipeline/bin/python"
 DBT_BIN = "/opt/venvs/pipeline/bin/dbt"
 INGESTION_POOL = "tmdb_ingestion"
@@ -15,24 +9,12 @@ INIT_TIMEOUT = timedelta(minutes=10)
 EXTRACT_TIMEOUT = timedelta(minutes=30)
 LOAD_TIMEOUT = timedelta(minutes=20)
 DBT_TIMEOUT = timedelta(minutes=30)
-OPS_DAGRUN_TIMEOUT = timedelta(hours=12)
 
-DATE_PATTERN = r"^$|^\d{4}-\d{2}-\d{2}$"
 RUN_ID_PATTERN = r"^$|^[A-Za-z0-9_.:=-]+$"
 
 _log = logging.getLogger("tmdb.dag")
 
-# Cắm kênh thông báo (Telegram/Slack/Email) sau này bằng cách thêm callable(context) vào đây.
 FAILURE_NOTIFIERS = []
-
-
-def load_entities():
-    with CONFIG_PATH.open("r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
-    return list(
-        (cfg.get("pipeline") or {}).get("run_order")
-        or ["movie_genres", "movies", "tv", "people"]
-    )
 
 
 def log_failure_callback(context):
