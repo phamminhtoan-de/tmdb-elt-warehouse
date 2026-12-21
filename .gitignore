@@ -9,3 +9,7 @@ dbt_transform/target/
 dbt_transform/logs/
 dbt_transform/dbt_packages/
 tests/
+!/tests/
+/tests/*
+!/tests/log_support.py
+!/tests/test_logger.py
