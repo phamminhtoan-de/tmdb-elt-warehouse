@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 import json
 import unittest
 
-from src.pipeline.discovery import discover_runs, split_csv
+from src.pipeline.runner import discover_runs, split_csv
 from src.pipeline.ops_plan import PlanError, build_plan, bronze_inputs
 from tests.fake_storage import FakeMinioStorage
 
@@ -22,7 +22,7 @@ class TestDiscovery(unittest.TestCase):
         put_run(self.storage, "movies", "tmdb_20261201", datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
         put_run(self.storage, "movies", "tmdb_bf_x", datetime(2026, 12, 10, 5, tzinfo=timezone.utc))
         put_run(self.storage, "tv", "tmdb_20261201", datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
-        self.storage.put_bytes("movies/run_id=tmdb_20261204/part-00001.parquet", b"x")  # chưa có _SUCCESS
+        self.storage.put_bytes("movies/run_id=tmdb_20261204/part-00001.parquet", b"x")
 
     def test_discovers_only_completed_runs_sorted_oldest_first(self):
         items = discover_runs(self.storage, "movies")
@@ -50,15 +50,24 @@ class TestPlan(unittest.TestCase):
         return build_plan({"entities": ["movies"], **params}, VALID, "stamp", "2026-12-20")
 
     def test_api(self):
-        plan = self.plan(dry_run=True, scope="bad")
+        with self.assertRaises(PlanError):
+            self.plan(dry_run=True, scope="bad")
+        plan = self.plan(mode="incremental", dry_run=True, scope="bad")
         self.assertTrue(plan["update_watermark"])
         self.assertFalse(plan["dry_run"])
         self.assertEqual(plan["run_id"], "tmdb_stamp")
-        for params in ({"start_date": "2026-11-01"}, {"end_date": "2026-12-07"}, {"mode": "full"}):
+        for params in (
+            {"mode": "incremental", "start_date": "2026-11-01"},
+            {"mode": "incremental", "end_date": "2026-12-07"},
+            {"mode": "full"},
+        ):
             self.assertFalse(self.plan(**params)["update_watermark"])
-            self.assertTrue(self.plan(update_watermark="yes", **params)["update_watermark"])
-        self.assertFalse(self.plan(update_watermark="no")["update_watermark"])
-        plan = self.plan(stop_after="extract", force=True, run_id="manual")
+            self.assertEqual(self.plan(update_watermark="yes", **params)["update_watermark"],
+                             params.get("mode") != "full")
+        with self.assertRaises(PlanError):
+            self.plan(mode="full", start_date="2026-12-01")
+        self.assertFalse(self.plan(mode="incremental", update_watermark="no")["update_watermark"])
+        plan = self.plan(mode="incremental", stop_after="extract", force=True, run_id="manual")
         self.assertTrue(plan["force"])
         self.assertEqual(plan["run_id"], "manual")
         self.assertEqual(bronze_inputs(plan, [{"entity": "movies", "ids": ["manual"]}]), [])

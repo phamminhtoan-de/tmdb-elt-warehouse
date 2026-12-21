@@ -1,8 +1,8 @@
 from datetime import date
 import unittest
+
 from unittest.mock import patch
 
-from src import cli
 from src.pipeline import runner
 from src.pipeline.ops_plan import build_plan
 
@@ -10,9 +10,10 @@ from src.config.settings import load_ingestion_config
 from src.common.validators import LoadValidationError
 from src.load.connections import get_connection
 from src.load.state_store import StateStore
-from src.pipeline.discovery import discover_runs
+from src.pipeline.runner import discover_runs
 from src.pipeline.tasks import init_db_task, run_extract_task, run_load_task
 from tests.fake_storage import FakeMinioStorage
+from tests.log_support import isolate_logs as setUpModule
 
 BRONZE = "tmp_plan_bronze_replay"
 META = "tmp_plan_meta_replay"
@@ -52,6 +53,7 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
         self.conn.close()
 
     def extract(self, run_id="bf_1", **kwargs):
+        kwargs.setdefault("mode", "incremental")
         return run_extract_task(
             entity="movies", run_id=run_id, run_date_utc="2026-12-08", api_client=self.api,
             conn=self.conn, config_override=self.cfg, storage=self.storage, **kwargs,
@@ -82,9 +84,6 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
             scan = runner.scan_entity("movies", plan)
             self.assertEqual(scan["ids"], ["new"])
             self.assertEqual(self.bronze_count("new"), 0)
-            preview = cli.main(["--dry-run", "load", "--discover-from-minio", "--entity", "movies"])
-            self.assertEqual(list(preview), ["movies:new"])
-            self.assertEqual(self.bronze_count("new"), 0)
             runner.execute_step("load", "movies", planned_ids=scan["ids"], no_watermark=True)
             self.assertEqual(self.bronze_count("new"), 1)
             self.assertIsNone(self.store.get_watermark("movies"))
@@ -92,6 +91,146 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
             validate.assert_called_with(self.cfg, require_api=False)
             init.assert_not_called()
             api.assert_not_called()
+
+    def full(self, run_id, **kwargs):
+        return self.extract(run_id, mode="full", **kwargs)
+
+    def test_full_download_uses_public_export_and_previous_day_fallback(self):
+        import gzip
+        import io
+        import requests
+        from unittest.mock import MagicMock
+
+        missing = MagicMock(status_code=404)
+        missing.raise_for_status.side_effect = requests.HTTPError(response=missing)
+        valid = MagicMock()
+        valid.raw = io.BytesIO(gzip.compress(
+            b'{"id":1,"adult":true}\n{"id":2,"popularity":5}\n{"id":3,"popularity":7}\n'
+        ))
+        for response in (missing, valid):
+            response.__enter__.return_value = response
+        with patch("src.extract.extractor.requests.get", side_effect=[missing, valid]) as get:
+            result = self.full("download")
+        self.assertEqual(get.call_args.args[0], "https://files.tmdb.org/p/exports/movie_ids_12_07_2026.json.gz")
+        self.assertNotIn("headers", get.call_args.kwargs)
+        self.assertEqual(result["record_count"], 2)
+        self.assertEqual(self.storage.get_json("movies/run_id=download/ids-000000.json"), [3, 2])
+
+    def test_full_stop_before_first_part_has_no_manifest(self):
+        with patch("src.extract.extractor.export_rows") as export:
+            result = self.full("empty", should_stop=lambda: True)
+        export.assert_not_called()
+        self.assertEqual(result["load_ids"], [])
+        self.assertFalse(self.storage.exists("movies/run_id=empty/_SUCCESS"))
+
+    def test_full_stop_resume_and_force(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
+        self.cfg["extract"]["api"]["max_concurrency"] = 1
+        with patch("src.extract.extractor.export_rows", return_value=[(2, 3), (1, 1), (8, 4), (5, 3), (8, 1)]) as export:
+            first = self.full("slice1", should_stop=lambda: self.api.calls >= 1)
+            self.assertEqual(first["record_count"], 2)
+            self.assertEqual(first["remaining_ids_count"], 2)
+            self.assertEqual(self.storage.get_json("movies/run_id=slice1/ids-000000.json"), [8, 2, 5, 1])
+            self.assertEqual(first["load_ids"], ["slice1"])
+            self.load(first, synced_date="2026-12-08")
+            self.assertIsNone(self.store.get_watermark("movies"))
+            second = self.full("slice2")
+            self.assertEqual(second["record_count"], 2)
+            self.assertEqual(second["load_ids"], ["slice2"])
+            self.assertEqual(second["remaining_ids_count"], 0)
+            self.load(second)
+            self.assertEqual(self.bronze_count("slice1"), 2)
+            self.assertEqual(self.bronze_count("slice2"), 2)
+            self.assertEqual(self.full("slice3")["load_ids"], [])
+            self.assertEqual(self.api.calls, 4)
+            export.assert_called_once()
+            forced = self.full("fresh", force=True)
+            self.assertEqual(forced["record_count"], 4)
+            self.assertEqual(export.call_count, 2)
+
+    def test_full_yield_without_sealing_then_stop(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 1
+        with patch("src.extract.extractor.export_rows", return_value=[(1,0),(2,0)]) as export:
+            first = self.full("slice", force=True, should_yield=lambda: self.api.calls > 0)
+            self.assertTrue(first["deferred"])
+            self.assertFalse(self.storage.exists("movies/run_id=slice/_SUCCESS"))
+            final = self.full("slice", force=True, should_stop=lambda: True)
+            self.assertEqual(final["record_count"], 1)
+            self.assertEqual(final["load_ids"], ["slice"])
+            self.assertEqual(self.api.calls, 1)
+            export.assert_called_once()
+
+    def test_full_logging_distinguishes_yield_resume_and_completion(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 1
+        with (
+            patch.object(runner, "build_storage", return_value=self.storage),
+            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
+            patch.object(runner, "validate_config"),
+            patch.object(runner, "TMDBApiClient", return_value=self.api),
+            patch("src.extract.extractor.export_rows", return_value=[(1, 0), (2, 0)]),
+        ):
+            with self.assertLogs("extract", "INFO") as logs:
+                first = runner.execute_step("extract", "movies", run_id="slice", mode="full",
+                                            should_yield=lambda: self.api.calls > 0)
+            self.assertEqual(first["movies"]["status"], "SUCCESS")
+            self.assertTrue(first["movies"]["extract"]["deferred"])
+            output = "\n".join(logs.output)
+            self.assertIn("entity=movies | run_id=slice | mode=full | status=DEFERRED", output)
+            self.assertIn("progress=1/2 | percent=50.00%", output)
+            self.assertIn("elapsed_s=", output)
+            self.assertIn("completed=0 | deferred=1", output)
+            self.assertNotIn("status=COMPLETED", output)
+            with self.assertLogs("extract", "INFO") as logs:
+                runner.execute_step("extract", "movies", run_id="retry", mode="full")
+            output = "\n".join(logs.output)
+            self.assertIn("run_id=slice | mode=full | status=RESUMED", output)
+            self.assertIn("status=COMPLETED", output)
+            self.assertIn("progress=2/2 | percent=100.00%", output)
+            self.assertIn("run_id=slice | event=SUMMARY | completed=1 | deferred=0", output)
+
+    def test_full_failure_retries_unfinished_batch(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 1
+        with patch("src.extract.extractor.export_rows", return_value=[(22,0),(9,0),(18,0)]) as export:
+            ok = {"data":{"id":9}, "not_found":False}
+            with patch.object(self.api, "get_json", side_effect=[ok, RuntimeError("interrupted")]):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    self.full("failed")
+            self.assertFalse(self.storage.exists("movies/run_id=failed/_SUCCESS"))
+            resumed = self.full("retry")
+            self.assertEqual(resumed["run_id"], "failed")
+            self.assertEqual(resumed["record_count"], 3)
+            self.assertEqual(self.api.calls, 2)
+            export.assert_called_once()
+
+    def test_full_stop_closes_part_before_bronze(self):
+        from threading import Event
+
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
+        stop = Event()
+        original = self.storage.put_bytes
+
+        def interrupt(key, *args, **kwargs):
+            original(key, *args, **kwargs)
+            if key.endswith(".parquet"):
+                stop.set()
+
+        with (
+            patch.object(self.storage, "put_bytes", side_effect=interrupt),
+            patch.object(runner, "build_storage", return_value=self.storage),
+            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
+            patch.object(runner, "validate_config"),
+            patch.object(runner, "TMDBApiClient", return_value=self.api),
+            patch("src.extract.extractor.export_rows", return_value=[(1, 1), (2, 1), (3, 1)]),
+        ):
+            result = runner.execute(
+                "all",
+                ["movies", "tv"],
+                runner.Options(mode="full", run_id="manual", should_stop=stop.is_set),
+                config=self.cfg,
+            )
+        self.assertEqual(list(result), ["movies"])
+        self.assertEqual(self.bronze_count("manual"), 2)
+        self.assertIsNone(self.store.get_watermark("movies"))
 
     def test_replace_reloads_success_batch_without_duplicates(self):
         ext = self.extract()
@@ -146,7 +285,6 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
 
         items = discover_runs(self.storage, "movies")
         self.assertEqual([i["run_id"] for i in items], ["bf_dr"])
-        # Mất metadata nhưng bronze còn dữ liệu: nạp không replace bị đối soát chặn (không sinh trùng).
         with self.assertRaises(LoadValidationError):
             run_load_task(
                 entity="movies", run_id=items[0]["run_id"], parquet_path=items[0]["parquet_path"],

@@ -1,6 +1,7 @@
 from datetime import date
 import logging
 import unittest
+
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -21,6 +22,7 @@ from src.load.state_store import StateStore
 from src.pipeline.tasks import init_db_task, run_extract_task, run_load_task
 from src.common.validators import ParquetValidationError
 from tests.fake_storage import FakeMinioStorage
+from tests.log_support import isolate_logs as setUpModule
 
 
 class FakeApiClient:
@@ -315,7 +317,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             )
 
     def test_load_validation_rejects_missing_part_bad_schema_and_count_mismatch(self):
-        # Missing part
         run_uri, parts, _ = self._put_multipart_dataset(
             "movies", "missing_p", [[make_record(1, {"title": "A"}, "missing_p")]]
         )
@@ -326,7 +327,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
                 conn=self.conn, config_override=self.cfg, storage=self.storage,
             )
 
-        # Bad Arrow schema
         bad_table = pa.table({"id": pa.array(["not-int"], type=pa.string())})
         sink = pa.BufferOutputStream()
         pq.write_table(bad_table, sink)
@@ -346,7 +346,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
                 conn=self.conn, config_override=self.cfg, storage=self.storage,
             )
 
-        # Total records mismatch
         run_uri_m, parts_m, _ = self._put_multipart_dataset(
             "movies", "bad_total", [[make_record(1, {"title": "A"}, "bad_total")]]
         )
@@ -361,7 +360,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             )
 
     def test_soft_delete_dual_counters_for_both_modes(self):
-        # Mode True: keeps soft-deleted row
         run_id_on = "sd_on"
         recs_on = [
             make_record(1, {"title": "Live"}, run_id_on, is_deleted=False),
@@ -376,7 +374,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.assertEqual(res_on["records_loaded"], 2)
         self.assertEqual(self._count_bronze_batch("movies", run_id_on), 2)
 
-        # Mode False: filters soft-deleted row while still matching raw manifest.total_records
         run_id_off = "sd_off"
         recs_off = [
             make_record(3, {"title": "Live"}, run_id_off, is_deleted=False),
@@ -398,7 +395,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         run_uri, parts, _ = self._put_multipart_dataset("movies", run_id, [good_part1, good_part2])
         good_part2_bytes = self.storage.objects[parts[1]["object_key"]]
 
-        # Corrupt the last part after part 1 is valid and will be COPY'd
         self.storage.put_bytes(parts[1]["object_key"], b"not-a-valid-parquet-file")
         with self.assertRaises(ParquetValidationError):
             run_load_task(
@@ -409,7 +405,6 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.assertEqual(self._count_bronze_batch("movies", run_id), 0)
         self.assertIsNone(self.store.get_watermark("movies"))
 
-        # Fix last part and retry: must load all 3 rows exactly once
         self.storage.put_bytes(parts[1]["object_key"], good_part2_bytes)
         self.storage.reset_counters()
         res = run_load_task(
@@ -474,12 +469,14 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
                 patch.object(runner, "run_load_task", side_effect=fail_load),
                 patch.object(runner, "get_connection", return_value=self.conn_b),
                 patch.object(runner.time, "sleep"),
+                self.assertLogs(__name__, "WARNING") as retry_logs,
                 self.assertRaisesRegex(ParquetValidationError, "invalid part"),
             ):
                 runner._run_load_with_session_lock(
                     self.conn_a, pipeline, "movies", "retry", "s3://test/retry/",
                     None, self.cfg, self.storage, logging.getLogger(__name__),
                 )
+            self.assertIn("entity=movies | run_id=retry | status=RETRYING", retry_logs.output[0])
             self.assertTrue(self.conn_b.closed)
             self.assertTrue(try_acquire_entity_lock(observer, pipeline, "movies"))
 
@@ -496,11 +493,9 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
 
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
         self.assertFalse(try_acquire_entity_lock(self.conn_b, pipeline, "movies"))
-        # Different entity must still be acquirable in parallel
         self.assertTrue(try_acquire_entity_lock(self.conn_b, pipeline, "tv"))
         self.assertTrue(release_entity_lock(self.conn_b, pipeline, "tv"))
 
-        # Commit checkpoint mid-pipeline on session A -> B must still see BUSY
         store_a.save_checkpoint(
             run_id="mid_cp_run",
             entity="movies",
@@ -511,11 +506,9 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
         )
         self.assertFalse(try_acquire_entity_lock(self.conn_b, pipeline, "movies"))
 
-        # Release unlocks cleanly
         self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
         self.assertTrue(try_acquire_entity_lock(self.conn_b, pipeline, "movies"))
 
-        # Closing owning session releases lock automatically
         self.conn_b.close()
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
         self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
@@ -551,18 +544,16 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
         self.assertEqual(results["movies"]["status"], "BUSY")
         self.assertEqual(results["tv"]["status"], "SUCCESS")
         self.assertEqual(cli_main.get_cli_exit_code(results), 1)
-        # Ensure TMDB API was NEVER called for locked 'movies' and no movie object written
         self.assertFalse(any("/movie" in ep for ep in called_endpoints))
         self.assertFalse(any(k.startswith("movies/") for k in self.storage.objects))
         self.assertTrue(any(k.startswith("tv/") for k in self.storage.objects))
 
-    def test_cli_all_pending_checks_lock_and_releases_after_error(self):
+    def test_planned_load_checks_lock_and_releases_after_error(self):
         pipeline = self.cfg["pipeline"]["name"]
         store_a = StateStore(self.conn_a, metadata_schema="tmp_lock_meta")
+        run_id = "pend_batch"
 
-        # Seed pending extract checkpoints for both movies and tv
         for entity, rec_id in (("movies", 11), ("tv", 22)):
-            run_id = f"pend_{entity}"
             rec = make_record(rec_id, {"title": f"Item {rec_id}"}, run_id)
             p_bytes, cnt = records_to_parquet_bytes([rec])
             key = f"{entity}/run_id={run_id}/part-00001.parquet"
@@ -587,7 +578,6 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
                 end_date=date(2026, 12, 11),
             )
 
-        # Hold movies lock on session A while B runs --all-pending for movies,tv
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
         with (
             patch.object(runner, "load_ingestion_config", return_value=self.cfg),
@@ -595,13 +585,14 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "build_storage", return_value=self.storage),
             patch.object(runner, "get_connection", return_value=self.conn_b),
         ):
-            res1 = cli_main.main(["load", "--all-pending", "--entity", "movies,tv"])
+            res1 = runner.execute(
+                "load", ["movies", "tv"], runner.Options(), config=self.cfg, planned_ids=[run_id]
+            )
 
         self.assertEqual(res1["movies"]["status"], "BUSY")
-        self.assertEqual(res1["tv:pend_tv"]["status"], "SUCCESS")
+        self.assertEqual(res1[f"tv:{run_id}"]["status"], "SUCCESS")
         self.assertEqual(cli_main.get_cli_exit_code(res1), 1)
 
-        # Release movies lock on session A; reopen B because cli_main closed it in finally
         self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
         self.conn_b = get_connection()
         with (
@@ -610,19 +601,20 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "build_storage", return_value=self.storage),
             patch.object(runner, "get_connection", return_value=self.conn_b),
         ):
-            res2 = cli_main.main(["load", "--all-pending", "--entity", "movies,tv"])
+            res2 = runner.execute(
+                "load", ["movies", "tv"], runner.Options(), config=self.cfg, planned_ids=[run_id]
+            )
 
-        self.assertEqual(res2["movies:pend_movies"]["status"], "SUCCESS")
+        self.assertEqual(res2[f"movies:{run_id}"]["status"], "SUCCESS")
         self.assertEqual(cli_main.get_cli_exit_code(res2), 0)
         with self.conn_a.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM tmp_lock_bronze.movies WHERE batch_id = 'pend_movies'")
+            cur.execute("SELECT COUNT(*) FROM tmp_lock_bronze.movies WHERE batch_id = %s", (run_id,))
             self.assertEqual(int(cur.fetchone()[0]), 1)
-            cur.execute("SELECT COUNT(*) FROM tmp_lock_bronze.tv WHERE batch_id = 'pend_tv'")
+            cur.execute("SELECT COUNT(*) FROM tmp_lock_bronze.tv WHERE batch_id = %s", (run_id,))
             self.assertEqual(int(cur.fetchone()[0]), 1)
         self.assertEqual(store_a.get_watermark("movies"), date(2026, 12, 11))
         self.assertEqual(store_a.get_watermark("tv"), date(2026, 12, 11))
 
-        # Verify lock was released after CLI finished (including error case)
         self.conn_b = get_connection()
         with (
             patch.object(runner, "load_ingestion_config", return_value=self.cfg),

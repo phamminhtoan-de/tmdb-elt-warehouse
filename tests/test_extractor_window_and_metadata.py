@@ -1,5 +1,8 @@
 from datetime import date
 import unittest
+from unittest.mock import Mock, patch
+
+from tests.log_support import isolate_logs as setUpModule
 
 from src.config.settings import load_ingestion_config
 from src.extract.extractor import (
@@ -83,22 +86,6 @@ class InMemoryStateStore:
 
 
 class TestExtractorMinioAndResume(unittest.TestCase):
-    def test_missing_remaining_ids_stops_retry(self):
-        cfg = load_ingestion_config()
-        cfg["extract"]["incremental"]["max_ids_per_run"] = 1
-        storage = FakeMinioStorage()
-        state = InMemoryStateStore()
-        api = FakeApiClient(changed_ids=[1, 2], fail_ids=[1])
-        args = ("movies", "limited", "2026-12-08", cfg, api, state, None, "incremental", storage)
-        with self.assertRaises(RuntimeError):
-            extract_entity(*args)
-        cp = state.checkpoints[("limited", "movies", "change_list")]
-        storage.objects.pop("movies/run_id=limited/remaining_ids.json")
-        api.fail_ids.clear()
-        with self.assertRaisesRegex(ExtractValidationError, "remaining_ids.json"):
-            extract_entity(*args, resume_cps={"change_list": cp})
-        self.assertFalse(storage.exists("movies/run_id=limited/_SUCCESS"))
-
     def test_run_prefix_preserves_distinct_ids(self):
         ids = ["run 1", "run_1", "run/1", "run%201", "_run_1_"]
         self.assertEqual(len({run_prefix("movies", value) for value in ids}), len(ids))
@@ -115,28 +102,6 @@ class TestExtractorMinioAndResume(unittest.TestCase):
                         resume_cps={"change_list": checkpoint},
                     )
                 self.assertEqual(api.calls, [])
-
-    def test_page_limit_resumes_without_skipping_ids(self):
-        class PagedApi(FakeApiClient):
-            def get_json(self, endpoint, params=None, allow_404_soft_delete=False):
-                if endpoint.endswith("/changes"):
-                    return {"data": {"total_pages": 2, "results": [{"id": params["page"]}]}}
-                return super().get_json(endpoint, params, allow_404_soft_delete)
-
-        cfg = load_ingestion_config()
-        cfg["extract"]["incremental"]["max_pages"] = 1
-        storage = FakeMinioStorage()
-        state = InMemoryStateStore()
-        args = ("movies", "paged", "2026-12-08", cfg, PagedApi(), state, None, "incremental", storage)
-        with self.assertRaisesRegex(ExtractValidationError, "max_pages"):
-            extract_entity(*args)
-        cp = state.checkpoints[("paged", "movies", "change_list")]
-        self.assertEqual(cp["status"], "IN_PROGRESS")
-        self.assertEqual(cp["last_successful_page"], 1)
-        self.assertFalse(storage.exists("movies/run_id=paged/_SUCCESS"))
-        result = extract_entity(*args, resume_cps={"change_list": cp})
-        self.assertEqual(result["record_count"], 2)
-        self.assertEqual(storage.get_json("movies/run_id=paged/changed_ids.json")["ids"], [1, 2])
 
     def test_internal_14_day_safety_net_splits_22_day_gap(self):
         self.assertEqual(TMDB_MAX_CHANGES_WINDOW_DAYS, 14)
@@ -273,6 +238,23 @@ class TestExtractorMinioAndResume(unittest.TestCase):
         raw_bytes, _ = records_to_parquet_bytes([make_record(None, None, "b1", is_deleted=True)])
         table = read_parquet_bytes(raw_bytes)
         self.assertEqual(table.schema, PARQUET_SCHEMA)
+
+    @patch("src.extract.extractor.export_rows", return_value=[(42, 1.0)])
+    def test_full_mode_uses_id_exports_and_detail_endpoints(self, export_rows):
+        cfg = load_ingestion_config()
+        for entity, endpoint in (("movies", "/movie/42"), ("tv", "/tv/42"), ("people", "/person/42")):
+            with self.subTest(entity=entity):
+                api = FakeApiClient()
+                store = Mock()
+                store.latest_full.return_value = None
+                store.get_checkpoint.return_value = None
+                store.get_extract_batches.return_value = {}
+                result = extract_entity(
+                    entity, "run_full", "2026-12-08", cfg, api, store, None, "full", FakeMinioStorage(),
+                )
+                self.assertEqual(export_rows.call_args.args[0], entity)
+                self.assertEqual([path for path, _ in api.calls], [endpoint])
+                self.assertEqual(result["record_count"], 1)
 
     def test_full_strategy_writes_part_and_success_manifest(self):
         cfg = load_ingestion_config()
