@@ -32,12 +32,18 @@ def compute_backoff_delay(attempt, base_delay=1.0, max_delay=15.0, jitter=True):
     return delay
 
 
-def run_with_db_retry(fn, retry_config=None, logger=None):
+def parse_retry_config(retry_config):
     cfg = retry_config or {}
-    max_retries = int(cfg.get("max_retries", 3))
-    base_delay = float(cfg.get("base_delay_seconds", 1.0))
-    max_delay = float(cfg.get("max_delay_seconds", 15.0))
-    jitter = bool(cfg.get("jitter", True))
+    return (
+        int(cfg.get("max_retries", 3)),
+        float(cfg.get("base_delay_seconds", 1.0)),
+        float(cfg.get("max_delay_seconds", 15.0)),
+        bool(cfg.get("jitter", True)),
+    )
+
+
+def run_with_db_retry(fn, retry_config=None, logger=None):
+    max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
     for attempt in range(max_retries + 1):
@@ -72,7 +78,7 @@ def get_connection(retry_config=None, logger=None):
 
     port = int(DB_PORT)
 
-    def _connect():
+    def connect():
         return psycopg2.connect(
             host=DB_HOST,
             port=port,
@@ -82,15 +88,11 @@ def get_connection(retry_config=None, logger=None):
             options="-c timezone=UTC",
         )
 
-    return run_with_db_retry(_connect, retry_config=retry_config, logger=logger)
+    return run_with_db_retry(connect, retry_config=retry_config, logger=logger)
 
 
 def run_transaction_with_retry(fn, retry_config=None, logger=None):
-    cfg = retry_config or {}
-    max_retries = int(cfg.get("max_retries", 3))
-    base_delay = float(cfg.get("base_delay_seconds", 1.0))
-    max_delay = float(cfg.get("max_delay_seconds", 15.0))
-    jitter = bool(cfg.get("jitter", True))
+    max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
     for attempt in range(max_retries + 1):
@@ -124,7 +126,7 @@ def run_transaction_with_retry(fn, retry_config=None, logger=None):
                     pass
 
 
-def _validate_identifier(name):
+def validate_identifier(name):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         raise ValueError(f"Tên schema không hợp lệ: {name!r}")
     return name
@@ -136,8 +138,8 @@ def init_metadata_and_targets(
     target_schema="bronze",
     metadata_schema="metadata",
 ):
-    target_schema = _validate_identifier(target_schema)
-    metadata_schema = _validate_identifier(metadata_schema)
+    target_schema = validate_identifier(target_schema)
+    metadata_schema = validate_identifier(metadata_schema)
     ddl_sql = Path(sql_path).read_text(encoding="utf-8")
 
     query = sql.SQL(ddl_sql).format(
@@ -145,9 +147,15 @@ def init_metadata_and_targets(
         bronze=sql.Identifier(target_schema),
     )
 
-    with conn.cursor() as cur:
-        cur.execute(query)
-    conn.commit()
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+        run_migration_sql(
+            conn,
+            Path(SQL_INIT_PATH).parent / "migrations" / "001_rename_watermark_columns.sql",
+            target_schema=target_schema,
+            metadata_schema=metadata_schema,
+        )
 
 
 def run_migration_sql(
@@ -156,8 +164,8 @@ def run_migration_sql(
     target_schema="bronze",
     metadata_schema="metadata",
 ):
-    target_schema = _validate_identifier(target_schema)
-    metadata_schema = _validate_identifier(metadata_schema)
+    target_schema = validate_identifier(target_schema)
+    metadata_schema = validate_identifier(metadata_schema)
     migration_sql = Path(sql_path).read_text(encoding="utf-8")
 
     query = sql.SQL(migration_sql).format(
@@ -169,7 +177,6 @@ def run_migration_sql(
 
     with conn.cursor() as cur:
         cur.execute(query)
-    conn.commit()
 
 
 def compute_entity_lock_key(pipeline_name, entity):
@@ -178,12 +185,20 @@ def compute_entity_lock_key(pipeline_name, entity):
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
+def is_conn_closed(conn):
+    return conn is None or getattr(conn, "closed", 0) != 0
+
+
+def reset_failed_transaction(conn):
+    if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
+        conn.rollback()
+
+
 def is_connection_alive(conn):
-    if conn is None or getattr(conn, "closed", 0) != 0:
+    if is_conn_closed(conn):
         return False
     try:
-        if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
-            conn.rollback()
+        reset_failed_transaction(conn)
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
@@ -195,8 +210,7 @@ def is_connection_alive(conn):
 
 def try_acquire_entity_lock(conn, pipeline_name, entity):
     lock_key = compute_entity_lock_key(pipeline_name, entity)
-    if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
-        conn.rollback()
+    reset_failed_transaction(conn)
     with conn.cursor() as cur:
         cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
         row = cur.fetchone()
@@ -205,12 +219,11 @@ def try_acquire_entity_lock(conn, pipeline_name, entity):
 
 
 def release_entity_lock(conn, pipeline_name, entity):
-    if conn is None or getattr(conn, "closed", 0) != 0:
+    if is_conn_closed(conn):
         return False
     lock_key = compute_entity_lock_key(pipeline_name, entity)
     try:
-        if conn.info.transaction_status == pg_extensions.TRANSACTION_STATUS_INERROR:
-            conn.rollback()
+        reset_failed_transaction(conn)
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
             row = cur.fetchone()
