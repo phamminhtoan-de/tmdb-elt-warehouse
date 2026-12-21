@@ -1,12 +1,28 @@
+{{
+    config(
+        materialized='incremental',
+        incremental_strategy='append',
+        indexes=[{'columns': ['tv_id', 'snapshot_date'], 'unique': true}],
+        pre_hook="{{ prepare_silver_changes('tv', 'tv_id', true) }}",
+        post_hook="{{ finish_silver_changes() }}"
+    )
+}}
+
 with ranked as (
 
     select
         *,
         row_number() over (
             partition by tv_id, snapshot_date
-            order by extracted_at desc, loaded_at desc
+            order by extracted_at desc, loaded_at desc, batch_id desc
         ) as rn
-    from {{ ref('stg_tv') }}
+    from {{ ref('stg_tv') }} s
+    {% if is_incremental() %}
+    where exists (
+        select 1 from pg_temp.silver_changed_keys k
+        where k.tv_id = s.tv_id and k.snapshot_date = s.snapshot_date
+    )
+    {% endif %}
 
 ),
 
