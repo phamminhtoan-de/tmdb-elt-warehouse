@@ -1,6 +1,13 @@
+{{ config(materialized='incremental', incremental_strategy='append', indexes=[{'columns': ['batch_id']}]) }}
+
 with source as (
 
-    select * from {{ source('bronze', 'people') }}
+    select b.* from {{ source('bronze', 'people') }} b
+    {% if is_incremental() %}
+    where not exists (
+        select 1 from {{ this }} s where s.batch_id = b.batch_id
+    )
+    {% endif %}
 
 )
 
