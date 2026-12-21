@@ -1,6 +1,8 @@
 from datetime import date
 import unittest
 
+from tests.log_support import isolate_logs as setUpModule
+
 from src.load.connections import get_connection, init_metadata_and_targets
 from src.load.state_store import StateStore
 

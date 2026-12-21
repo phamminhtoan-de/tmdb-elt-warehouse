@@ -1,5 +1,7 @@
 import unittest
 
+from tests.log_support import isolate_logs as setUpModule
+
 from src.config.settings import load_ingestion_config
 from src.load.connections import get_connection, init_metadata_and_targets
 from src.common.validators import REQUIRED_ENTITIES, validate_required_entities
