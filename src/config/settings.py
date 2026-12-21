@@ -47,7 +47,7 @@ def require_positive_number(value, name):
     return float(value)
 
 
-def require_non_empty_str(value, name):
+def require_non_empty_string(value, name):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Cấu hình '{name}' phải là chuỗi khác rỗng")
     return value.strip()
@@ -76,7 +76,7 @@ def validate_extract_config(extract_cfg):
     )
 
     storage_cfg = extract_cfg.get("storage") or {}
-    require_non_empty_str(storage_cfg.get("bucket", MINIO_BUCKET), "extract.storage.bucket")
+    require_non_empty_string(storage_cfg.get("bucket", MINIO_BUCKET), "extract.storage.bucket")
     retention_days = storage_cfg.get("retention_days")
     if retention_days is not None:
         require_int(retention_days, "extract.storage.retention_days", min_value=1)
@@ -112,8 +112,8 @@ def validate_extract_config(extract_cfg):
 
 
 def validate_load_config(load_cfg):
-    require_non_empty_str(load_cfg.get("target_schema"), "load.target_schema")
-    require_non_empty_str(load_cfg.get("metadata_schema"), "load.metadata_schema")
+    require_non_empty_string(load_cfg.get("target_schema"), "load.target_schema")
+    require_non_empty_string(load_cfg.get("metadata_schema"), "load.metadata_schema")
 
     append_cfg = load_cfg.get("append") or {}
     require_int(append_cfg.get("batch_size", 500), "load.append.batch_size", min_value=1)

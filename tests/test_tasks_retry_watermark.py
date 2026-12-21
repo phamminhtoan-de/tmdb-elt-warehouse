@@ -1,5 +1,6 @@
 from datetime import date
 import logging
+from threading import Timer
 import unittest
 
 from unittest.mock import patch
@@ -16,10 +17,11 @@ from src.load.connections import (
     get_connection,
     release_entity_lock,
     try_acquire_entity_lock,
+    wait_for_entity_lock,
 )
-from src.common.parquet import make_record, records_to_parquet_bytes
+from src.common.parquet import make_record, convert_records_to_parquet_bytes
 from src.load.state_store import StateStore
-from src.pipeline.tasks import init_db_task, run_extract_task, run_load_task
+from src.pipeline.tasks import initialize_database_task, run_extract_task, run_load_task
 from src.common.validators import ParquetValidationError
 from tests.fake_storage import FakeMinioStorage
 from tests.log_support import isolate_logs as setUpModule
@@ -42,7 +44,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.cfg["load"]["metadata_schema"] = "tmp_plan_meta_t4"
         self.conn = get_connection()
         self.storage = FakeMinioStorage()
-        init_db_task(conn=self.conn, config_override=self.cfg, storage=self.storage)
+        initialize_database_task(conn=self.conn, config_override=self.cfg, storage=self.storage)
         self.store = StateStore(self.conn, metadata_schema="tmp_plan_meta_t4")
 
     def tearDown(self):
@@ -56,7 +58,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
     def test_init_db_task_applies_bucket_retention(self):
         self.assertIsNone(self.storage.ensured_retention_days)
         self.cfg["extract"]["storage"]["retention_days"] = 7
-        init_db_task(conn=self.conn, config_override=self.cfg, storage=self.storage)
+        initialize_database_task(conn=self.conn, config_override=self.cfg, storage=self.storage)
         self.assertEqual(self.storage.ensured_retention_days, 7)
 
     def test_load_rejects_wrong_manifest_identity(self):
@@ -73,6 +75,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
                 self.assertIsNone(self.store.get_watermark("movies"))
 
     def test_load_retry_next_day_reads_checkpoint_end_date_and_never_rewinds(self):
+        self.cfg["extract"]["default_mode"] = "incremental"
         api = FakeApiClient()
 
         ext_08 = run_extract_task(
@@ -160,6 +163,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.assertEqual(self.store.get_watermark("movies"), date(2026, 12, 9))
 
     def test_legacy_local_checkpoint_is_ignored_and_reextracted_to_minio(self):
+        self.cfg["extract"]["default_mode"] = "incremental"
         self.store.save_checkpoint(
             run_id="legacy_local_run",
             entity="movies",
@@ -181,7 +185,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.assertEqual(res["parquet_path"], "s3://tmdb-raw/movies/run_id=legacy_local_run/")
 
     def test_load_without_synced_date_or_checkpoint_raises_value_error(self):
-        part_bytes, row_count = records_to_parquet_bytes([make_record(101, {"title": "A"}, "b_orphan")])
+        part_bytes, row_count = convert_records_to_parquet_bytes([make_record(101, {"title": "A"}, "b_orphan")])
         self.storage.put_bytes("movies/run_id=b_orphan/part-00001.parquet", part_bytes)
         self.storage.put_json(
             "movies/run_id=b_orphan/_SUCCESS",
@@ -205,7 +209,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             )
 
     def test_failed_load_transaction_does_not_advance_watermark(self):
-        part_bytes, row_count = records_to_parquet_bytes(
+        part_bytes, row_count = convert_records_to_parquet_bytes(
             [{"id": 101, "payload": "{invalid-json", "is_deleted": False, "batch_id": "b_fail", "extracted_at": "2026-12-08T00:00:00Z"}]
         )
         self.storage.put_bytes("movies/run_id=b_fail/part-00001.parquet", part_bytes)
@@ -231,13 +235,13 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             )
         self.assertIsNone(self.store.get_watermark("movies"))
 
-    def _put_multipart_dataset(self, entity, run_id, part_record_lists):
+    def put_multipart_dataset(self, entity, run_id, part_record_lists):
         prefix = f"{entity}/run_id={run_id}"
         parts = []
         total_records = 0
         total_soft_deleted = 0
         for idx, recs in enumerate(part_record_lists, start=1):
-            part_bytes, row_count = records_to_parquet_bytes(recs)
+            part_bytes, row_count = convert_records_to_parquet_bytes(recs)
             key = f"{prefix}/part-{idx:05d}.parquet"
             self.storage.put_bytes(key, part_bytes)
             soft_del = sum(1 for r in recs if r["is_deleted"])
@@ -263,7 +267,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         )
         return f"s3://tmdb-raw/{prefix}/", parts, total_records
 
-    def _count_bronze_batch(self, table, batch_id):
+    def count_bronze_batch(self, table, batch_id):
         with self.conn.cursor() as cur:
             cur.execute(
                 f"SELECT COUNT(*) FROM tmp_plan_bronze_t4.{table} WHERE batch_id = %s",
@@ -278,7 +282,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             [make_record(3, {"title": "M3"}, run_id)],
             [make_record(4, {"title": "M4"}, run_id), make_record(5, {"title": "M5"}, run_id)],
         ]
-        run_uri, _, total = self._put_multipart_dataset("movies", run_id, part_lists)
+        run_uri, _, total = self.put_multipart_dataset("movies", run_id, part_lists)
 
         self.storage.reset_counters()
         res = run_load_task(
@@ -287,7 +291,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         )
         self.assertEqual(res["records_loaded"], total)
         self.assertEqual(self.storage.parquet_read_count(), 3)
-        self.assertEqual(self._count_bronze_batch("movies", run_id), 5)
+        self.assertEqual(self.count_bronze_batch("movies", run_id), 5)
 
         self.storage.reset_counters()
         repeat = run_load_task(
@@ -299,7 +303,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         self.assertEqual(self.storage.parquet_bytes_read(), 0)
 
     def test_empty_batch_respects_allow_zero_records(self):
-        run_uri, _, _ = self._put_multipart_dataset("movies", "empty_ok", [])
+        run_uri, _, _ = self.put_multipart_dataset("movies", "empty_ok", [])
         res = run_load_task(
             "movies", "empty_ok", run_uri, synced_date="2026-12-10",
             conn=self.conn, config_override=self.cfg, storage=self.storage,
@@ -311,13 +315,13 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         with self.assertRaises(ParquetValidationError):
             run_load_task(
                 "movies", "empty_fail",
-                self._put_multipart_dataset("movies", "empty_fail", [])[0],
+                self.put_multipart_dataset("movies", "empty_fail", [])[0],
                 synced_date="2026-12-10",
                 conn=self.conn, config_override=self.cfg, storage=self.storage,
             )
 
     def test_load_validation_rejects_missing_part_bad_schema_and_count_mismatch(self):
-        run_uri, parts, _ = self._put_multipart_dataset(
+        run_uri, parts, _ = self.put_multipart_dataset(
             "movies", "missing_p", [[make_record(1, {"title": "A"}, "missing_p")]]
         )
         del self.storage.objects[parts[0]["object_key"]]
@@ -346,7 +350,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
                 conn=self.conn, config_override=self.cfg, storage=self.storage,
             )
 
-        run_uri_m, parts_m, _ = self._put_multipart_dataset(
+        run_uri_m, parts_m, _ = self.put_multipart_dataset(
             "movies", "bad_total", [[make_record(1, {"title": "A"}, "bad_total")]]
         )
         self.storage.put_json(
@@ -365,34 +369,34 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
             make_record(1, {"title": "Live"}, run_id_on, is_deleted=False),
             make_record(2, None, run_id_on, is_deleted=True),
         ]
-        uri_on, _, _ = self._put_multipart_dataset("movies", run_id_on, [recs_on])
+        uri_on, _, _ = self.put_multipart_dataset("movies", run_id_on, [recs_on])
         self.cfg["load"]["append"]["soft_delete_on_404"] = True
         res_on = run_load_task(
             "movies", run_id_on, uri_on, synced_date="2026-12-10",
             conn=self.conn, config_override=self.cfg, storage=self.storage,
         )
         self.assertEqual(res_on["records_loaded"], 2)
-        self.assertEqual(self._count_bronze_batch("movies", run_id_on), 2)
+        self.assertEqual(self.count_bronze_batch("movies", run_id_on), 2)
 
         run_id_off = "sd_off"
         recs_off = [
             make_record(3, {"title": "Live"}, run_id_off, is_deleted=False),
             make_record(4, None, run_id_off, is_deleted=True),
         ]
-        uri_off, _, _ = self._put_multipart_dataset("movies", run_id_off, [recs_off])
+        uri_off, _, _ = self.put_multipart_dataset("movies", run_id_off, [recs_off])
         self.cfg["load"]["append"]["soft_delete_on_404"] = False
         res_off = run_load_task(
             "movies", run_id_off, uri_off, synced_date="2026-12-11",
             conn=self.conn, config_override=self.cfg, storage=self.storage,
         )
         self.assertEqual(res_off["records_loaded"], 1)
-        self.assertEqual(self._count_bronze_batch("movies", run_id_off), 1)
+        self.assertEqual(self.count_bronze_batch("movies", run_id_off), 1)
 
     def test_corrupt_last_part_rolls_back_first_part_and_retry_loads_once(self):
         run_id = "rollback_last_part"
         good_part1 = [make_record(10, {"title": "P1"}, run_id), make_record(11, {"title": "P2"}, run_id)]
         good_part2 = [make_record(12, {"title": "P3"}, run_id)]
-        run_uri, parts, _ = self._put_multipart_dataset("movies", run_id, [good_part1, good_part2])
+        run_uri, parts, _ = self.put_multipart_dataset("movies", run_id, [good_part1, good_part2])
         good_part2_bytes = self.storage.objects[parts[1]["object_key"]]
 
         self.storage.put_bytes(parts[1]["object_key"], b"not-a-valid-parquet-file")
@@ -402,7 +406,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
                 conn=self.conn, config_override=self.cfg, storage=self.storage,
             )
 
-        self.assertEqual(self._count_bronze_batch("movies", run_id), 0)
+        self.assertEqual(self.count_bronze_batch("movies", run_id), 0)
         self.assertIsNone(self.store.get_watermark("movies"))
 
         self.storage.put_bytes(parts[1]["object_key"], good_part2_bytes)
@@ -413,7 +417,7 @@ class TestTasksMinioRetryAndWatermark(unittest.TestCase):
         )
         self.assertEqual(res["records_loaded"], 3)
         self.assertEqual(self.storage.parquet_read_count(), 2)
-        self.assertEqual(self._count_bronze_batch("movies", run_id), 3)
+        self.assertEqual(self.count_bronze_batch("movies", run_id), 3)
         self.assertEqual(self.store.get_watermark("movies"), date(2026, 12, 12))
 
 
@@ -426,7 +430,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
         self.conn_a = get_connection()
         self.conn_b = get_connection()
         self.storage = FakeMinioStorage()
-        init_db_task(conn=self.conn_a, config_override=self.cfg, storage=self.storage)
+        initialize_database_task(conn=self.conn_a, config_override=self.cfg, storage=self.storage)
 
     def tearDown(self):
         for c in (self.conn_a, self.conn_b):
@@ -451,6 +455,48 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_bronze_waits_for_extract_then_loads_once(self):
+        pipeline = self.cfg["pipeline"]["name"]
+        self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
+
+        def finish_extract_then_wait(conn, name, entity, timeout):
+            self.assertEqual(timeout, 300)
+            release = Timer(0.1, release_entity_lock, (self.conn_a, name, entity))
+            release.start()
+            try:
+                return wait_for_entity_lock(conn, name, entity, 3)
+            finally:
+                release.join()
+
+        with (
+            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
+            patch.object(runner, "validate_config"),
+            patch.object(runner, "build_storage", return_value=self.storage),
+            patch.object(runner, "get_connection", return_value=self.conn_b),
+            patch.object(runner, "wait_for_entity_lock", side_effect=finish_extract_then_wait) as wait,
+            patch.object(runner, "run_load_task", return_value={"skipped": False}) as load,
+        ):
+            result = runner.execute_step("load", "movies", planned_ids=["batch_1"], no_watermark=True)
+        wait.assert_called_once()
+        load.assert_called_once()
+        self.assertEqual(result["movies:batch_1"]["status"], "SUCCESS")
+        self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
+
+    def test_lock_timeout_preserves_owner_and_resets_waiting_session(self):
+        pipeline = self.cfg["pipeline"]["name"]
+        self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
+        with self.conn_b.cursor() as cur:
+            cur.execute("SHOW lock_timeout")
+            before = cur.fetchone()
+        self.assertFalse(wait_for_entity_lock(self.conn_b, pipeline, "movies", 0.05))
+        self.assertFalse(try_acquire_entity_lock(self.conn_b, pipeline, "movies"))
+        self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
+        self.assertTrue(wait_for_entity_lock(self.conn_b, pipeline, "movies", 1))
+        with self.conn_b.cursor() as cur:
+            cur.execute("SHOW lock_timeout")
+            self.assertEqual(cur.fetchone(), before)
+        self.assertFalse(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
+
     def test_failed_load_after_reconnect_releases_replacement_session(self):
         pipeline = self.cfg["pipeline"]["name"]
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
@@ -472,7 +518,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
                 self.assertLogs(__name__, "WARNING") as retry_logs,
                 self.assertRaisesRegex(ParquetValidationError, "invalid part"),
             ):
-                runner._run_load_with_session_lock(
+                runner.run_load_with_session_lock(
                     self.conn_a, pipeline, "movies", "retry", "s3://test/retry/",
                     None, self.cfg, self.storage, logging.getLogger(__name__),
                 )
@@ -514,6 +560,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
         self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
 
     def test_cli_extract_skips_busy_entity_without_calling_api_and_exits_nonzero(self):
+        self.cfg["extract"]["default_mode"] = "incremental"
         pipeline = self.cfg["pipeline"]["name"]
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
 
@@ -555,7 +602,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
 
         for entity, rec_id in (("movies", 11), ("tv", 22)):
             rec = make_record(rec_id, {"title": f"Item {rec_id}"}, run_id)
-            p_bytes, cnt = records_to_parquet_bytes([rec])
+            p_bytes, cnt = convert_records_to_parquet_bytes([rec])
             key = f"{entity}/run_id={run_id}/part-00001.parquet"
             self.storage.put_bytes(key, p_bytes)
             self.storage.put_json(
@@ -585,7 +632,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "build_storage", return_value=self.storage),
             patch.object(runner, "get_connection", return_value=self.conn_b),
         ):
-            res1 = runner.execute(
+            res1 = runner.execute_pipeline(
                 "load", ["movies", "tv"], runner.Options(), config=self.cfg, planned_ids=[run_id]
             )
 
@@ -601,7 +648,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "build_storage", return_value=self.storage),
             patch.object(runner, "get_connection", return_value=self.conn_b),
         ):
-            res2 = runner.execute(
+            res2 = runner.execute_pipeline(
                 "load", ["movies", "tv"], runner.Options(), config=self.cfg, planned_ids=[run_id]
             )
 

@@ -16,7 +16,7 @@ PARQUET_SCHEMA = pa.schema(
 )
 
 
-def utc_now_iso():
+def get_utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -32,11 +32,11 @@ def make_record(record_id, payload_dict, batch_id, is_deleted=False, extracted_a
         "payload": payload_str,
         "is_deleted": bool(is_deleted),
         "batch_id": str(batch_id),
-        "extracted_at": extracted_at or utc_now_iso(),
+        "extracted_at": extracted_at or get_utc_now_iso(),
     }
 
 
-def records_to_table(records):
+def convert_records_to_table(records):
     columns = {
         "id": [
             int(r["id"]) if r["id"] is not None and not isinstance(r["id"], bool) else None
@@ -50,8 +50,8 @@ def records_to_table(records):
     return pa.Table.from_pydict(columns, schema=PARQUET_SCHEMA)
 
 
-def records_to_parquet_bytes(records, compression="snappy"):
-    table = records_to_table(records)
+def convert_records_to_parquet_bytes(records, compression="snappy"):
+    table = convert_records_to_table(records)
     buffer = io.BytesIO()
     pq.write_table(table, buffer, compression=compression)
     return buffer.getvalue(), table.num_rows

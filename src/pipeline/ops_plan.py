@@ -3,14 +3,14 @@ import re
 
 VALID_MODES = ("incremental", "full")
 VALID_RELOAD_SCOPES = ("pending_only", "specific_runs", "date_range", "all")
-_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:=-]+$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:=-]+$")
 
 
 class PlanError(ValueError):
     pass
 
 
-def _entities(raw, valid_entities):
+def parse_entities(raw, valid_entities):
     selected = []
     for item in raw or []:
         name = str(item).strip()
@@ -24,7 +24,7 @@ def _entities(raw, valid_entities):
     return selected
 
 
-def _date(value, name):
+def parse_date(value, name):
     text = str(value or "").strip()
     if not text:
         return None
@@ -34,19 +34,19 @@ def _date(value, name):
         raise PlanError(f"Param '{name}' phải có dạng YYYY-MM-DD, nhận: {text!r}") from exc
 
 
-def _run_id(value, name="run_id"):
+def parse_run_id(value, name="run_id"):
     text = str(value or "").strip()
-    if not _RUN_ID_RE.match(text):
+    if not RUN_ID_RE.match(text):
         raise PlanError(f"Param '{name}' chứa ký tự không hợp lệ: {text!r}")
     return text
 
 
-def _build_api_plan(params, plan, policy, stamp, run_date):
+def build_api_plan(params, plan, policy, stamp, run_date):
     mode = params.get("mode")
     if mode not in VALID_MODES:
         raise PlanError("mode bắt buộc là 'incremental' hoặc 'full'")
-    start = _date(params.get("start_date"), "start_date")
-    end = _date(params.get("end_date"), "end_date")
+    start = parse_date(params.get("start_date"), "start_date")
+    end = parse_date(params.get("end_date"), "end_date")
     if start and start > (end or date.fromisoformat(run_date)):
         raise PlanError("start_date phải <= end_date")
     if mode == "full":
@@ -55,7 +55,7 @@ def _build_api_plan(params, plan, policy, stamp, run_date):
         plan["update_watermark"] = False
     elif policy == "auto":
         plan["update_watermark"] = not (start or end)
-    run_id = _run_id(params.get("run_id") or f"tmdb_{stamp}")
+    run_id = parse_run_id(params.get("run_id") or f"tmdb_{stamp}")
     if mode == "full" and params.get("force") and params.get("run_id"):
         run_id = f"{run_id}_{stamp}"
     plan.update(
@@ -66,7 +66,7 @@ def _build_api_plan(params, plan, policy, stamp, run_date):
     return plan
 
 
-def _build_parquet_plan(params, plan, policy, stop):
+def build_parquet_plan(params, plan, policy, stop):
     if stop == "extract":
         raise PlanError("Parquet không hỗ trợ stop_after=extract")
     scope = params.get("scope", "pending_only")
@@ -78,15 +78,15 @@ def _build_parquet_plan(params, plan, policy, stop):
     ids = []
     start = end = None
     if scope == "specific_runs":
-        ids = list(dict.fromkeys(_run_id(r, "run_ids") for r in params.get("run_ids") or []))
+        ids = list(dict.fromkeys(parse_run_id(r, "run_ids") for r in params.get("run_ids") or []))
         if not ids:
             raise PlanError("Thiếu run_ids")
     if scope == "date_range":
-        start = _date(params.get("from_date"), "from_date")
-        end = _date(params.get("to_date"), "to_date")
+        start = parse_date(params.get("from_date"), "from_date")
+        end = parse_date(params.get("to_date"), "to_date")
         if not (start or end) or (start and end and start > end):
             raise PlanError("Khoảng ngày quét không hợp lệ")
-    synced = _date(params.get("synced_date"), "synced_date") if policy == "yes" else None
+    synced = parse_date(params.get("synced_date"), "synced_date") if policy == "yes" else None
     plan.update(scope=scope, run_ids=ids, replace=replace, dry_run=bool(params.get("dry_run")),
                 from_date=start and start.isoformat(), to_date=end and end.isoformat(),
                 synced_date=synced and synced.isoformat())
@@ -103,19 +103,25 @@ def build_plan(params, valid_entities, stamp, run_date):
         raise PlanError("update_watermark phải là auto, yes hoặc no")
     plan = {
         "source": source, "stop_after": stop,
-        "entities": _entities(params.get("entities", valid_entities), valid_entities),
+        "entities": parse_entities(params.get("entities", valid_entities), valid_entities),
         "update_watermark": policy == "yes", "dry_run": False,
     }
     if source == "api":
-        return _build_api_plan(params, plan, policy, stamp, run_date)
-    return _build_parquet_plan(params, plan, policy, stop)
+        return build_api_plan(params, plan, policy, stamp, run_date)
+    return build_parquet_plan(params, plan, policy, stop)
 
 
-def bronze_inputs(plan, outputs):
-
+def build_bronze_inputs(plan, outputs):
     items = list(outputs)
-    if {item["entity"] for item in items} != set(plan["entities"]):
-        raise PlanError("Thiếu kết quả cho entity đã chọn")
+    expected = set(plan["entities"])
+    received = {item["entity"] for item in items}
+    if missing := expected - received:
+        step = "extract_api" if plan["source"] == "api" else "scan_minio"
+        tasks = ", ".join(f"raw_layer.{entity}.{step}" for entity in sorted(missing))
+        raise PlanError(f"Thiếu XCom từ {tasks}. Kiểm tra và chạy lại các task này trước plan_bronze. "
+                        "Mark Success thủ công không tạo kết quả XCom.")
+    if unexpected := received - expected:
+        raise PlanError(f"Nhận kết quả ngoài danh sách entity đã chọn: {sorted(unexpected)}")
     if plan["source"] == "parquet":
         found = {rid for item in items for rid in item["matched"]}
         missing = set(plan["run_ids"]) - found

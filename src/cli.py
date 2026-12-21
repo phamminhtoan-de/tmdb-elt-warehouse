@@ -16,7 +16,7 @@ def get_cli_exit_code(run_results):
     return 0
 
 
-def _parse_entities(raw_entities, config):
+def parse_entities(raw_entities, config):
     run_order = list(config["pipeline"]["run_order"])
     if not raw_entities:
         return run_order
@@ -62,18 +62,18 @@ def main(argv=None):
     command = args.command or "all"
 
     config = runner.load_ingestion_config()
-    entities = _parse_entities(args.entity, config)
+    entities = parse_entities(args.entity, config)
 
     if command == "load":
         run_ids = split_csv([args.run_id]) if args.run_id else []
         if not run_ids:
             parser.error("Lệnh 'load' bắt buộc phải truyền --run-id.")
-        return runner.execute("load", entities, runner.Options(), config=config, planned_ids=run_ids)
+        return runner.execute_pipeline("load", entities, runner.Options(), config=config, planned_ids=run_ids)
 
     run_id = args.run_id.strip() if args.run_id else None
     if run_id and "," in run_id:
         parser.error("Lệnh 'extract'/'all' chỉ nhận 1 --run-id.")
-    return runner.execute(command, entities, runner.Options(run_id=run_id), config=config)
+    return runner.execute_pipeline(command, entities, runner.Options(run_id=run_id), config=config)
 
 
 if __name__ == "__main__":

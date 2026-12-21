@@ -7,6 +7,28 @@ from unittest.mock import patch
 
 
 class TestDagStructure(unittest.TestCase):
+    def test_load_bronze_in_isolated_python(self):
+        path = Path(__file__).resolve().parents[1] / "dags" / "DAG_pipeline.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        fn = next(node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == "load_bronze")
+        fn.decorator_list = []
+        namespace = {}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
+        batches = [{"entity": "tv", "ids": ["other"]}, {"entity": "movies", "ids": ["a", "b"]}]
+        cases = [
+            ({"source": "api", "mode": "full"}, {"planned_ids": ["a", "b"], "no_watermark": True}),
+            ({"source": "api", "mode": "incremental", "force": False, "run_id": "a", "update_watermark": True},
+             {"run_id": "a", "replace": False, "no_watermark": False}),
+            ({"source": "parquet", "replace": True, "synced_date": None, "update_watermark": False},
+             {"planned_ids": ["a", "b"], "replace": True, "synced_date": None, "no_watermark": True}),
+        ]
+        for plan, expected in cases:
+            with self.subTest(plan=plan), patch("src.pipeline.runner.execute_step") as run:
+                run.return_value = {"movies": {"load": {"skipped": False}}}
+                self.assertTrue(namespace["load_bronze"]("movies", batches, plan))
+                run.assert_called_once_with("load", "movies", **expected)
+
     def test_single_dag(self):
         dags = Path(__file__).resolve().parents[1] / "dags"
         self.assertEqual([p.name for p in dags.glob("DAG*.py")], ["DAG_pipeline.py"])
@@ -18,8 +40,9 @@ class TestDagStructure(unittest.TestCase):
         for token in ('dag_id="tmdb_elt_pipeline"', 'schedule="0 0 * * *"', 'max_active_runs=2',
                       'catchup=False', 'is_paused_upon_creation=True', 'task.external_python',
                       'none_failed_min_one_success', 'pool=INGESTION_POOL', 'log_failure_callback',
-                      'group_id="raw_layer"', 'group_id="bronze_layer"', 'group_id=model_name',
-                      'group_id="silver_layer"', 'group_id="gold_layer"', 'mart_cast_analytics'):
+                      'group_id="raw_layer"', 'group_id="bronze_layer"', 'group_id="load_tables"',
+                      'task_id=model_name', 'group_id="silver_layer"', 'group_id="gold_layer"',
+                      'mart_cast_analytics'):
             self.assertIn(token, source)
         for token in ("main.py", "src.cli", "psycopg2", "requests"):
             self.assertNotIn(token, source)
@@ -45,17 +68,20 @@ class TestDagStructure(unittest.TestCase):
             raw = f"raw_layer.{entity}"
             for step in ("prepare_api", "extract_api", "scan_minio"):
                 self.assertEqual(dag.get_task(f"{raw}.{step}").task_group.group_id, raw)
-            bronze = f"bronze_layer.{entity}"
-            load = dag.get_task(f"{bronze}.load_bronze")
-            self.assertEqual(load.task_group.group_id, bronze)
+            load = dag.get_task(f"bronze_layer.load_tables.{entity}")
+            self.assertEqual(load.task_group.group_id, "bronze_layer.load_tables")
             self.assertIn("bronze_layer.choose_tables", load.upstream_task_ids)
             self.assertIn("run_silver", load.downstream_task_ids)
 
-        for layer, count in (("silver_layer", 11), ("gold_layer", 16)):
+        expected_groups = {
+            "silver_layer": (11, {"silver_layer.silver_staging", "silver_layer.silver_intermediate"}),
+            "gold_layer": (16, {"gold_layer.gold_core", "gold_layer.gold_analytics"}),
+        }
+        for layer, (count, groups) in expected_groups.items():
             tasks = [t for t in dag.tasks if t.task_id.startswith(layer + ".")]
             self.assertEqual(len(tasks), count)
-            self.assertEqual(len({t.task_group.group_id for t in tasks}), count)
+            self.assertEqual({t.task_group.group_id for t in tasks}, groups)
             for t in tasks:
-                self.assertEqual(t.task_id, t.task_group.group_id + ".dbt_build")
-        dim = dag.get_task("gold_layer.gold_core.dim_movie.dbt_build")
-        self.assertIn("gold_layer.gold_core.fct_movie_daily_snapshot.dbt_build", dim.downstream_task_ids)
+                self.assertFalse(t.task_id.endswith(".dbt_build"))
+        dim = dag.get_task("gold_layer.gold_core.dim_movie")
+        self.assertIn("gold_layer.gold_core.fct_movie_daily_snapshot", dim.downstream_task_ids)

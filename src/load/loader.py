@@ -10,8 +10,8 @@ from src.logger import get_ingestion_logger, log_event
 from src.load.state_store import StateStore
 from src.common.validators import (
     ParquetValidationError,
-    read_and_validate_manifest,
-    read_and_validate_parquet_bytes,
+    load_validated_manifest,
+    load_validated_parquet_table,
     validate_manifest_structure,
     validate_post_load_count,
 )
@@ -25,7 +25,7 @@ def format_copy_cell_payload(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def format_copy_cell_ts(value):
+def format_copy_cell_timestamp(value):
     if value is None:
         return ""
     if isinstance(value, datetime):
@@ -65,7 +65,7 @@ def append_to_target(cur, target_schema, target_table, rows, batch_size=500):
                 format_copy_cell_payload(payload),
                 "true" if bool(is_deleted) else "false",
                 "" if batch_id is None else str(batch_id),
-                format_copy_cell_ts(extracted_at),
+                format_copy_cell_timestamp(extracted_at),
             ]
         )
         buffered_count += 1
@@ -90,7 +90,7 @@ def count_loaded_batch_rows(cur, target_schema, target_table, batch_id):
     return int(row[0]) if row else 0
 
 
-def parse_utc_ts(value):
+def parse_utc_timestamp(value):
     if isinstance(value, datetime):
         dt = value
     else:
@@ -100,7 +100,7 @@ def parse_utc_ts(value):
     return dt.astimezone(timezone.utc)
 
 
-def iter_validated_part_chunks(table, batch_size=500, soft_delete_on_404=True):
+def iterate_validated_part_chunks(table, batch_size=500, soft_delete_on_404=True):
     chunk_size = max(1, int(batch_size))
     for record_batch in table.to_batches(max_chunksize=chunk_size):
         chunk_rows = []
@@ -114,7 +114,7 @@ def iter_validated_part_chunks(table, batch_size=500, soft_delete_on_404=True):
                     row["payload"],
                     is_deleted,
                     str(row["batch_id"]) if row["batch_id"] is not None else None,
-                    parse_utc_ts(row["extracted_at"]) if row["extracted_at"] is not None else None,
+                    parse_utc_timestamp(row["extracted_at"]) if row["extracted_at"] is not None else None,
                 )
             )
         if chunk_rows:
@@ -130,7 +130,7 @@ def prepare_load_input(
     run_id,
 ):
     if manifest is None:
-        return read_and_validate_manifest(
+        return load_validated_manifest(
             storage,
             parquet_path,
             allow_zero_records=allow_zero_records,
@@ -147,7 +147,7 @@ def prepare_load_input(
 
 
 @dataclass(frozen=True)
-class _LoadSpec:
+class LoadSpec:
     entity: str
     run_id: str
     batch_id: str
@@ -175,7 +175,7 @@ def copy_manifest_parts(cur, storage, manifest, spec):
             data = storage.get_bytes(object_key)
         except FileNotFoundError as exc:
             raise ParquetValidationError(f"Thiếu file part trên MinIO: {object_key}") from exc
-        table, part_rows = read_and_validate_parquet_bytes(
+        table, part_rows = load_validated_parquet_table(
             data,
             expected_count=part.get("record_count"),
             allow_zero_records=True,
@@ -185,7 +185,7 @@ def copy_manifest_parts(cur, storage, manifest, spec):
         raw_rows_read += part_rows
 
         if part_rows > 0:
-            for chunk_rows in iter_validated_part_chunks(
+            for chunk_rows in iterate_validated_part_chunks(
                 table,
                 batch_size=spec.batch_size,
                 soft_delete_on_404=spec.soft_delete_on_404,
@@ -258,7 +258,7 @@ def handle_load_failure(
         )
 
 
-def _run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
+def run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
     store.upsert_batch_status(spec.batch_id, spec.entity, "RUNNING", records_loaded=0, cur=cur)
 
     if spec.replace:
@@ -333,7 +333,7 @@ def load_parquet_to_target(
 
     store = state_store or StateStore(conn, metadata_schema=metadata_schema)
     mode = manifest.get("mode", "incremental")
-    spec = _LoadSpec(
+    spec = LoadSpec(
         entity=entity,
         run_id=run_id,
         batch_id=batch_id,
@@ -364,7 +364,7 @@ def load_parquet_to_target(
                     "batch_id": batch_id,
                 }
 
-            eligible_rows_loaded, watermark_updated = _run_load_in_cursor(
+            eligible_rows_loaded, watermark_updated = run_load_in_cursor(
                 cur, store, storage, manifest, spec, synced_date, log
             )
 

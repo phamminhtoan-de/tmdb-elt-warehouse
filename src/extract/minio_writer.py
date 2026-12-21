@@ -4,11 +4,11 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from src.common.parquet import make_record, records_to_parquet_bytes
+from src.common.parquet import make_record, convert_records_to_parquet_bytes
 from src.common.validators import ExtractValidationError, validate_parquet_bytes
 
 
-def run_prefix(entity, run_id):
+def build_run_prefix(entity, run_id):
     if not isinstance(run_id, str) or not run_id.strip():
         raise ValueError("Thiếu run_id")
     return f"{entity}/run_id={quote(run_id, safe='')}/"
@@ -36,7 +36,7 @@ def load_changed_ids_object(storage, object_key, default_batch_size):
 
 
 def upload_verified_part(storage, object_key, records, compression):
-    parquet_bytes, row_count = records_to_parquet_bytes(records, compression=compression)
+    parquet_bytes, row_count = convert_records_to_parquet_bytes(records, compression=compression)
     storage.put_bytes(object_key, parquet_bytes, content_type="application/octet-stream")
     uploaded_bytes = storage.get_bytes(object_key)
     validate_parquet_bytes(

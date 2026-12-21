@@ -119,7 +119,7 @@ class TMDBApiClient:
             return retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
         return compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
 
-    def _sleep_before_retry(self, attempt, endpoint, status=None, exc=None):
+    def sleep_before_retry(self, attempt, endpoint, status=None, exc=None):
         sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
         if exc is not None:
             self.logger.warning(
@@ -157,7 +157,7 @@ class TMDBApiClient:
                 sleep_sec,
             )
             return
-        self._sleep_before_retry(attempt, endpoint, status=status)
+        self.sleep_before_retry(attempt, endpoint, status=status)
 
     def parse_json_response(self, res, endpoint):
         try:
@@ -178,7 +178,7 @@ class TMDBApiClient:
             except (requests.ConnectionError, requests.Timeout) as exc:
                 if attempt >= self.max_retries:
                     raise TMDBApiError(f"Lỗi mạng sau {attempt} lần retry tại {endpoint}: {exc}") from exc
-                self._sleep_before_retry(attempt, endpoint, exc=exc)
+                self.sleep_before_retry(attempt, endpoint, exc=exc)
                 continue
 
             status = res.status_code

@@ -1,25 +1,23 @@
 from datetime import timedelta
-from time import monotonic
 
 import pendulum
-from airflow.sdk import Param, PokeReturnValue, TaskGroup, Variable, dag, task
+from airflow.sdk import Param, TaskGroup, Variable, dag, task
 
 from src.config.settings import load_ingestion_config
 from src.pipeline.dag_common import (
-    DBT_TIMEOUT, EXTRACT_TIMEOUT, INGESTION_POOL, INIT_TIMEOUT, LOAD_TIMEOUT,
-    PIPELINE_PYTHON, RUN_ID_PATTERN, dbt_build_cmd,
+    DBT_TIMEOUT, INGESTION_POOL, INIT_TIMEOUT, LOAD_TIMEOUT,
+    PIPELINE_PYTHON, RUN_ID_PATTERN, build_dbt_command,
     log_failure_callback,
 )
-from src.pipeline.ops_plan import VALID_MODES, bronze_inputs, build_plan
+from src.pipeline.ops_plan import VALID_MODES, build_bronze_inputs, build_plan
 
 
-def _dbt_model_task(model_name, indirect_selection="cautious"):
-    @task.bash(task_id="dbt_build", execution_timeout=DBT_TIMEOUT, max_active_tis_per_dag=1)
-    def _run():
-        return dbt_build_cmd(f"--select {model_name}", model_name, indirect_selection)
+def dbt_model_task(model_name, indirect_selection="cautious"):
+    @task.bash(task_id=model_name, execution_timeout=DBT_TIMEOUT, max_active_tis_per_dag=1)
+    def run():
+        return build_dbt_command(f"--select {model_name}", model_name, indirect_selection)
 
-    with TaskGroup(group_id=model_name, tooltip=f"dbt build --select {model_name}"):
-        return _run()
+    return run()
 
 
 STOP_KEY = "tmdb_extract_stop"
@@ -44,24 +42,7 @@ ANALYTICS_MODELS = (
 )
 
 
-def _load_bronze_kwargs(item, plan):
-    if plan.get("mode") == "full":
-        return {"planned_ids": item["ids"], "no_watermark": True}
-    if plan["source"] == "api":
-        return {
-            "run_id": plan["run_id"],
-            "replace": plan["force"],
-            "no_watermark": not plan["update_watermark"],
-        }
-    return {
-        "planned_ids": item["ids"],
-        "replace": plan["replace"],
-        "synced_date": plan["synced_date"],
-        "no_watermark": not plan["update_watermark"],
-    }
-
-
-def _build_silver_layer():
+def build_silver_layer():
     with TaskGroup(
         group_id="silver_layer",
         tooltip="Biến đổi và kiểm thử dbt tầng Silver theo từng bảng (staging -> intermediate)",
@@ -71,19 +52,19 @@ def _build_silver_layer():
             tooltip="4 bảng staging làm sạch dữ liệu JSONB từ bronze",
         ) as silver_staging:
             for model in STAGING_MODELS:
-                _dbt_model_task(model)
+                dbt_model_task(model)
 
         with TaskGroup(
             group_id="silver_intermediate",
             tooltip="7 bảng intermediate dedup, tách mảng cast/genre và hợp nhất people",
         ) as silver_intermediate:
-            int_movies_latest = _dbt_model_task("int_movies_latest")
-            int_movies_daily_dedup = _dbt_model_task("int_movies_daily_dedup")
-            int_movie_cast_exploded = _dbt_model_task("int_movie_cast_exploded")
-            int_movie_genres_exploded = _dbt_model_task("int_movie_genres_exploded")
-            int_people_unified = _dbt_model_task("int_people_unified")
-            int_tv_latest = _dbt_model_task("int_tv_latest")
-            int_tv_daily_dedup = _dbt_model_task("int_tv_daily_dedup")
+            int_movies_latest = dbt_model_task("int_movies_latest")
+            int_movies_daily_dedup = dbt_model_task("int_movies_daily_dedup")
+            int_movie_cast_exploded = dbt_model_task("int_movie_cast_exploded")
+            int_movie_genres_exploded = dbt_model_task("int_movie_genres_exploded")
+            int_people_unified = dbt_model_task("int_people_unified")
+            int_tv_latest = dbt_model_task("int_tv_latest")
+            int_tv_daily_dedup = dbt_model_task("int_tv_daily_dedup")
 
             int_movies_latest >> [
                 int_movies_daily_dedup,
@@ -97,7 +78,7 @@ def _build_silver_layer():
     return silver_layer
 
 
-def _build_gold_layer():
+def build_gold_layer():
     with TaskGroup(
         group_id="gold_layer",
         tooltip="Biến đổi và kiểm thử dbt tầng Gold theo từng bảng (core -> analytics)",
@@ -106,18 +87,18 @@ def _build_gold_layer():
             group_id="gold_core",
             tooltip="Star Schema 9 bảng (5 dim, 2 fact snapshot, 2 bridge)",
         ) as gold_core:
-            dims = {name: _dbt_model_task(name, indirect_selection="cautious") for name in DIM_MODELS}
+            dims = {name: dbt_model_task(name, indirect_selection="cautious") for name in DIM_MODELS}
 
-            fct_movie_daily_snapshot = _dbt_model_task(
+            fct_movie_daily_snapshot = dbt_model_task(
                 "fct_movie_daily_snapshot", indirect_selection="eager"
             )
-            fct_tv_daily_snapshot = _dbt_model_task(
+            fct_tv_daily_snapshot = dbt_model_task(
                 "fct_tv_daily_snapshot", indirect_selection="eager"
             )
-            bridge_movie_genre = _dbt_model_task(
+            bridge_movie_genre = dbt_model_task(
                 "bridge_movie_genre", indirect_selection="eager"
             )
-            bridge_movie_cast = _dbt_model_task(
+            bridge_movie_cast = dbt_model_task(
                 "bridge_movie_cast", indirect_selection="eager"
             )
 
@@ -131,7 +112,7 @@ def _build_gold_layer():
             tooltip="7 bảng OBT báo cáo phân tích (mart_*_analytics)",
         ) as gold_analytics:
             for model in ANALYTICS_MODELS:
-                _dbt_model_task(model)
+                dbt_model_task(model)
 
         gold_core >> gold_analytics
     return gold_layer
@@ -213,37 +194,27 @@ def tmdb_elt_pipeline():
             execute_step("reset", entity, run_id=plan["run_id"])
         return entity
 
-    @task.sensor(mode="reschedule", poke_interval=10, timeout=timedelta(days=365),
-                 pool=INGESTION_POOL, execution_timeout=EXTRACT_TIMEOUT,
-                 priority_weight=10, weight_rule="absolute")
+    @task(pool=INGESTION_POOL, execution_timeout=None,
+          priority_weight=10, weight_rule="absolute")
     def extract_api(entity, plan, ti=None):
         from src.pipeline.runner import execute_step
 
         full = plan["mode"] == "full"
-        deadline = monotonic() + 240
 
         def should_stop():
             return stop_requested() or bool(ti.get_ti_count(
                 dag_id=ti.dag_id, run_ids=[ti.run_id], states=["failed", "upstream_failed"],
             ))
 
-        def should_yield():
-            return monotonic() >= deadline or ti.get_dr_count(dag_id=ti.dag_id, states=["running"]) > 1
-
-        if full and should_yield():
-            return PokeReturnValue(is_done=False)
         result = execute_step(
             "extract", entity, run_id=plan["run_id"], run_date=plan["run_date"],
             mode=plan["mode"], start_date=plan["start_date"], end_date=plan["end_date"],
             force=full and plan["force"], should_stop=should_stop if full else None,
-            should_yield=should_yield if full else None,
         )
         data = result[entity]["extract"]
-        if data.get("deferred"):
-            return PokeReturnValue(is_done=False)
-        return PokeReturnValue(is_done=True, xcom_value={
+        return {
             "entity": entity, "ids": data.get("load_ids", [data["run_id"]]),
-        })
+        }
 
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=LOAD_TIMEOUT)
@@ -260,11 +231,11 @@ def tmdb_elt_pipeline():
     @task(trigger_rule="none_failed_min_one_success")
     def plan_bronze(plan, extracted, scanned):
         outputs = extracted if plan["source"] == "api" else scanned
-        return bronze_inputs(plan, [output for output in outputs if output is not None])
+        return build_bronze_inputs(plan, [output for output in outputs if output is not None])
 
     @task.branch
     def choose_tables(batches):
-        return [f"bronze_layer.{item['entity']}.load_bronze" for item in batches]
+        return [f"bronze_layer.load_tables.{item['entity']}" for item in batches]
 
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=timedelta(hours=12), priority_weight=20, weight_rule="absolute",
@@ -273,7 +244,15 @@ def tmdb_elt_pipeline():
         from src.pipeline.runner import execute_step
 
         item = next(batch for batch in batches if batch["entity"] == entity)
-        result = execute_step("load", entity, **_load_bronze_kwargs(item, plan))
+        if plan.get("mode") == "full":
+            options = {"planned_ids": item["ids"], "no_watermark": True}
+        elif plan["source"] == "api":
+            options = {"run_id": plan["run_id"], "replace": plan["force"],
+                       "no_watermark": not plan["update_watermark"]}
+        else:
+            options = {"planned_ids": item["ids"], "replace": plan["replace"],
+                       "synced_date": plan["synced_date"], "no_watermark": not plan["update_watermark"]}
+        result = execute_step("load", entity, **options)
         return any(not entry["load"]["skipped"] for entry in result.values())
 
     @task.short_circuit(trigger_rule="none_failed_min_one_success")
@@ -302,14 +281,14 @@ def tmdb_elt_pipeline():
         extracted >> clear_stop(plan) >> batches
         tables = choose_tables(batches)
         loaded = []
-        for entity in ENTITIES:
-            with TaskGroup(group_id=entity):
-                load = load_bronze(entity, batches, plan)
+        with TaskGroup(group_id="load_tables", tooltip="Nạp từng bảng vào PostgreSQL Bronze"):
+            for entity in ENTITIES:
+                load = load_bronze.override(task_id=entity)(entity, batches, plan)
                 tables >> load
                 loaded.append(load)
 
-    silver_layer = _build_silver_layer()
-    gold_layer = _build_gold_layer()
+    silver_layer = build_silver_layer()
+    gold_layer = build_gold_layer()
 
     run_silver(plan, loaded) >> silver_layer >> run_gold(plan) >> gold_layer
 

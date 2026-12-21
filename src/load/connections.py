@@ -25,7 +25,7 @@ RETRYABLE_DB_ERRORS = (
 )
 
 
-def _run_with_retry(fn, retry_config, logger, error_msg, warn_msg):
+def run_with_retry(fn, retry_config, logger, error_msg, warn_msg):
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
@@ -41,8 +41,8 @@ def _run_with_retry(fn, retry_config, logger, error_msg, warn_msg):
             time.sleep(sleep_sec)
 
 
-def run_with_db_retry(fn, retry_config=None, logger=None):
-    return _run_with_retry(
+def run_with_database_retry(fn, retry_config=None, logger=None):
+    return run_with_retry(
         fn,
         retry_config=retry_config,
         logger=logger,
@@ -75,13 +75,13 @@ def get_connection(retry_config=None, logger=None):
             options="-c timezone=UTC",
         )
 
-    return run_with_db_retry(connect, retry_config=retry_config, logger=logger)
+    return run_with_database_retry(connect, retry_config=retry_config, logger=logger)
 
 
 def run_transaction_with_retry(fn, retry_config=None, logger=None):
     log = logger or get_ingestion_logger("load")
 
-    def attempt_tx():
+    def attempt_transaction():
         conn = None
         try:
             conn = get_connection(retry_config=retry_config, logger=log)
@@ -93,8 +93,8 @@ def run_transaction_with_retry(fn, retry_config=None, logger=None):
                 except Exception:
                     pass
 
-    return _run_with_retry(
-        attempt_tx,
+    return run_with_retry(
+        attempt_transaction,
         retry_config=retry_config,
         logger=log,
         error_msg="Hết số lần retry transaction database (%d/%d): %s",
@@ -108,7 +108,7 @@ def validate_identifier(name):
     return name
 
 
-def init_metadata_and_targets(
+def initialize_warehouse_schemas(
     conn,
     sql_path=SQL_INIT_PATH,
     target_schema="bronze",
@@ -161,7 +161,7 @@ def compute_entity_lock_key(pipeline_name, entity):
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
-def is_conn_closed(conn):
+def is_connection_closed(conn):
     return conn is None or getattr(conn, "closed", 0) != 0
 
 
@@ -171,7 +171,7 @@ def reset_failed_transaction(conn):
 
 
 def is_connection_alive(conn):
-    if is_conn_closed(conn):
+    if is_connection_closed(conn):
         return False
     try:
         reset_failed_transaction(conn)
@@ -184,7 +184,7 @@ def is_connection_alive(conn):
         return False
 
 
-def _exec_advisory_lock(conn, fn_name, pipeline_name, entity):
+def execute_advisory_lock(conn, fn_name, pipeline_name, entity):
     lock_key = compute_entity_lock_key(pipeline_name, entity)
     query = sql.SQL("SELECT {fn}(%s)").format(fn=sql.Identifier(fn_name))
     reset_failed_transaction(conn)
@@ -196,13 +196,27 @@ def _exec_advisory_lock(conn, fn_name, pipeline_name, entity):
 
 
 def try_acquire_entity_lock(conn, pipeline_name, entity):
-    return _exec_advisory_lock(conn, "pg_try_advisory_lock", pipeline_name, entity)
+    return execute_advisory_lock(conn, "pg_try_advisory_lock", pipeline_name, entity)
+
+
+def wait_for_entity_lock(conn, pipeline_name, entity, timeout_seconds):
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    key = compute_entity_lock_key(pipeline_name, entity)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = %s", (max(1, int(timeout_seconds * 1000)),))
+                cur.execute("SELECT pg_advisory_lock(%s)", (key,))
+    except psycopg2.errors.LockNotAvailable:
+        return False
+    return True
 
 
 def release_entity_lock(conn, pipeline_name, entity):
-    if is_conn_closed(conn):
+    if is_connection_closed(conn):
         return False
     try:
-        return _exec_advisory_lock(conn, "pg_advisory_unlock", pipeline_name, entity)
+        return execute_advisory_lock(conn, "pg_advisory_unlock", pipeline_name, entity)
     except RETRYABLE_DB_ERRORS:
         return False

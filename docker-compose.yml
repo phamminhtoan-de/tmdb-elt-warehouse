@@ -52,10 +52,9 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:?Missing AIRFLOW_DB_PASSWORD}@airflow-db:5432/${AIRFLOW_DB_NAME:-airflow}"
       AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
       AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Missing AIRFLOW_ADMIN_PASSWORD}"
-      # Warehouse & MinIO inside container (overrides local .env values)
       DB_HOST: "${AIRFLOW_WAREHOUSE_DB_HOST:-host.docker.internal}"
       DB_PORT: "${DB_PORT:-5432}"
-      DB_NAME: "${WAREHOUSE_DB_NAME:-tmdb_warehouse_test}"
+      DB_NAME: "${WAREHOUSE_DB_NAME:-tmdb_warehouse}"
       DB_USER: "${DB_USER:?Missing DB_USER}"
       DB_PASSWORD: "${DB_PASSWORD:?Missing DB_PASSWORD}"
       MINIO_ENDPOINT: "minio:9000"

@@ -3,7 +3,7 @@ import json
 import unittest
 
 from src.pipeline.runner import discover_runs, split_csv
-from src.pipeline.ops_plan import PlanError, build_plan, bronze_inputs
+from src.pipeline.ops_plan import PlanError, build_plan, build_bronze_inputs
 from tests.fake_storage import FakeMinioStorage
 
 VALID = ["movie_genres", "movies", "tv", "people"]
@@ -70,7 +70,17 @@ class TestPlan(unittest.TestCase):
         plan = self.plan(mode="incremental", stop_after="extract", force=True, run_id="manual")
         self.assertTrue(plan["force"])
         self.assertEqual(plan["run_id"], "manual")
-        self.assertEqual(bronze_inputs(plan, [{"entity": "movies", "ids": ["manual"]}]), [])
+        self.assertEqual(build_bronze_inputs(plan, [{"entity": "movies", "ids": ["manual"]}]), [])
+
+    def test_missing_xcom_identifies_source_tasks_but_empty_ids_are_valid(self):
+        for source, task in (("api", "extract_api"), ("parquet", "scan_minio")):
+            with self.subTest(source=source):
+                plan = self.plan(source=source, mode="full", entities=["movies", "tv"])
+                rows = [{"entity": "movies", "ids": [], "matched": []}]
+                with self.assertRaisesRegex(PlanError, rf"raw_layer\.tv\.{task}"):
+                    build_bronze_inputs(plan, rows)
+                rows.append({"entity": "tv", "ids": [], "matched": []})
+                self.assertEqual(build_bronze_inputs(plan, rows), [])
 
     def test_reload(self):
         rows = [{"entity": "movies", "matched": ["a", "b"], "ids": ["a"]}]
@@ -78,13 +88,13 @@ class TestPlan(unittest.TestCase):
                           ("date_range", {"from_date":"2026-12-01"})):
             plan = self.plan(source="parquet", scope=scope, mode="bad", **kw)
             self.assertFalse(plan["update_watermark"])
-            self.assertEqual(bronze_inputs(plan, rows), [{"entity": "movies", "ids": ["a"]}])
+            self.assertEqual(build_bronze_inputs(plan, rows), [{"entity": "movies", "ids": ["a"]}])
             plan["dry_run"] = True
-            self.assertEqual(bronze_inputs(plan, rows), [])
+            self.assertEqual(build_bronze_inputs(plan, rows), [])
         plan = self.plan(source="parquet", scope="specific_runs", run_ids=["a","missing"])
         with self.assertRaises(PlanError):
-            bronze_inputs(plan, rows)
-        self.assertEqual(bronze_inputs(self.plan(source="parquet"),
+            build_bronze_inputs(plan, rows)
+        self.assertEqual(build_bronze_inputs(self.plan(source="parquet"),
                                        [{"entity":"movies","ids":[],"matched":[]}]), [])
 
     def test_invalid(self):

@@ -5,7 +5,7 @@ VALID_CHECKPOINT_STATUSES = {"IN_PROGRESS", "COMPLETED", "FAILED"}
 VALID_BATCH_STATUSES = {"PENDING", "RUNNING", "SUCCESS", "FAILED"}
 VALID_EXTRACT_BATCH_STATUSES = {"PENDING", "SUCCESS", "FAILED"}
 
-_CHECKPOINT_COLUMNS = (
+CHECKPOINT_COLUMNS = (
     "run_id",
     "entity",
     "phase",
@@ -18,13 +18,13 @@ _CHECKPOINT_COLUMNS = (
     "status",
     "updated_at",
 )
-_CHECKPOINT_SELECT_SQL = ", ".join(_CHECKPOINT_COLUMNS)
+CHECKPOINT_SELECT_SQL = ", ".join(CHECKPOINT_COLUMNS)
 
 
-def checkpoint_row_to_dict(row):
+def convert_checkpoint_row_to_dict(row):
     if not row:
         return None
-    return dict(zip(_CHECKPOINT_COLUMNS, row))
+    return dict(zip(CHECKPOINT_COLUMNS, row))
 
 
 class StateStore:
@@ -43,12 +43,12 @@ class StateStore:
         self.conn.commit()
         return rowcount
 
-    def _fetch_one(self, query, params=()):
+    def fetch_one(self, query, params=()):
         with self.conn.cursor() as cur:
             cur.execute(query, params)
             return cur.fetchone()
 
-    def _fetch_all(self, query, params=()):
+    def fetch_all(self, query, params=()):
         with self.conn.cursor() as cur:
             cur.execute(query, params)
             return cur.fetchall()
@@ -62,7 +62,7 @@ class StateStore:
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        row = self._fetch_one(query, (entity,))
+        row = self.fetch_one(query, (entity,))
         return row[0] if row else None
 
     def update_watermark(self, entity, sync_date, run_id, cur=None):
@@ -86,7 +86,7 @@ class StateStore:
 
         return self.execute_write(query, (entity, sync_date, run_id), cur=cur) == 1
 
-    def successful_runs(self, entity, run_ids):
+    def get_successful_runs(self, entity, run_ids):
         if not run_ids:
             return set()
         with self.conn.cursor() as cur:
@@ -228,35 +228,35 @@ class StateStore:
     def get_checkpoint(self, run_id, entity, phase):
         query = sql.SQL(
             f"""
-            SELECT {_CHECKPOINT_SELECT_SQL}
+            SELECT {CHECKPOINT_SELECT_SQL}
             FROM {{schema}}.pipeline_checkpoints
             WHERE run_id = %s AND entity = %s AND phase = %s
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        return checkpoint_row_to_dict(self._fetch_one(query, (run_id, entity, phase)))
+        return convert_checkpoint_row_to_dict(self.fetch_one(query, (run_id, entity, phase)))
 
     def get_entity_checkpoints(self, run_id, entity):
         query = sql.SQL(
             f"""
-            SELECT {_CHECKPOINT_SELECT_SQL}
+            SELECT {CHECKPOINT_SELECT_SQL}
             FROM {{schema}}.pipeline_checkpoints
             WHERE run_id = %s AND entity = %s
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
 
-        rows = self._fetch_all(query, (run_id, entity))
+        rows = self.fetch_all(query, (run_id, entity))
 
-        return {row[2]: checkpoint_row_to_dict(row) for row in rows}
+        return {row[2]: convert_checkpoint_row_to_dict(row) for row in rows}
 
-    def latest_full(self, entity):
+    def get_latest_full_checkpoint(self, entity):
         query = sql.SQL(
-            f"SELECT {_CHECKPOINT_SELECT_SQL} FROM {{}}.pipeline_checkpoints "
+            f"SELECT {CHECKPOINT_SELECT_SQL} FROM {{}}.pipeline_checkpoints "
             "WHERE entity = %s AND phase = 'full_ids' ORDER BY updated_at DESC LIMIT 1"
         ).format(sql.Identifier(self.metadata_schema))
-        return checkpoint_row_to_dict(self._fetch_one(query, (entity,)))
+        return convert_checkpoint_row_to_dict(self.fetch_one(query, (entity,)))
 
-    def pending_full_runs(self, entity, index_uri):
+    def get_pending_full_runs(self, entity, index_uri):
         query = sql.SQL("""
             SELECT f.run_id FROM {schema}.pipeline_checkpoints f
             JOIN {schema}.pipeline_checkpoints d USING (entity, run_id)
@@ -266,7 +266,7 @@ class StateStore:
               AND COALESCE(b.status,'') <> 'SUCCESS'
             ORDER BY f.chunk_index, f.run_id
         """).format(schema=sql.Identifier(self.metadata_schema))
-        return [row[0] for row in self._fetch_all(query, (entity, index_uri))]
+        return [row[0] for row in self.fetch_all(query, (entity, index_uri))]
 
     def init_extract_batches(self, run_id, entity, batches):
         if not batches:
@@ -304,7 +304,7 @@ class StateStore:
             ORDER BY batch_index ASC
             """
         ).format(schema=sql.Identifier(self.metadata_schema))
-        rows = self._fetch_all(query, (str(run_id), str(entity)))
+        rows = self.fetch_all(query, (str(run_id), str(entity)))
 
         return {
             int(row[0]): {

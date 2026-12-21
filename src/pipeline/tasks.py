@@ -16,16 +16,16 @@ from src.extract.api_client import TMDBApiClient
 from src.extract.extractor import (
     extract_entity,
     parse_utc_date,
-    utc_today,
+    get_utc_today,
 )
-from src.extract.minio_writer import run_prefix
-from src.load.connections import get_connection, init_metadata_and_targets, run_transaction_with_retry
+from src.extract.minio_writer import build_run_prefix
+from src.load.connections import get_connection, initialize_warehouse_schemas, run_transaction_with_retry
 from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger, log_event
 from src.common.minio_client import MinioStorage, is_s3_uri
 from src.load.state_store import StateStore
 from src.common.validators import (
-    read_and_validate_manifest,
+    load_validated_manifest,
     validate_required_entities,
     validate_run_parquet_dataset,
 )
@@ -88,7 +88,7 @@ def build_storage(config):
     )
 
 
-def init_db_task(
+def initialize_database_task(
     config_path=INGESTION_CONFIG_PATH,
     conn=None,
     config_override=None,
@@ -106,7 +106,7 @@ def init_db_task(
 
         active_storage = storage if storage is not None else build_storage(config)
 
-        init_metadata_and_targets(
+        initialize_warehouse_schemas(
             conn,
             sql_path=SQL_INIT_PATH,
             target_schema=load_cfg["target_schema"],
@@ -122,10 +122,10 @@ def init_db_task(
 
 def reset_extract(store, storage, entity, run_id):
     store.reset_run(run_id, entity)
-    storage.remove(f"{run_prefix(entity, run_id)}_SUCCESS")
+    storage.remove(f"{build_run_prefix(entity, run_id)}_SUCCESS")
 
 
-def _validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps):
+def validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps):
     if full and (parsed_start or parsed_end):
         raise ValueError("Full dùng ID export. Hãy dùng incremental để chọn khoảng ngày.")
     if full and entity != "movie_genres" and resume_cps and "full_ids" not in resume_cps:
@@ -134,11 +134,11 @@ def _validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resu
         raise ValueError("Run ID đã dùng cho full")
 
 
-def _prepare_extract_state(
+def prepare_extract_state(
     store, active_storage, entity, run_id, full, force, parsed_start, parsed_end, extract_logger
 ):
     resume_cps = store.get_entity_checkpoints(run_id, entity)
-    _validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
+    validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
     if force and not full:
         extract_logger.warning(
             "entity=%s | run_id=%s | mode=incremental | status=RESETTING | force=True",
@@ -150,7 +150,7 @@ def _prepare_extract_state(
     return resume_cps
 
 
-def _finalize_extract_result(entity, run_id, result, active_storage, allow_zero, *, full):
+def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, *, full):
     if full and "load_ids" in result:
         return {"entity": entity, **result}
 
@@ -173,7 +173,7 @@ def _finalize_extract_result(entity, run_id, result, active_storage, allow_zero,
     }
 
 
-def _resolve_load_synced_date(store, entity, run_id, synced_date, update_watermark):
+def resolve_load_synced_date(store, entity, run_id, synced_date, update_watermark):
     if not update_watermark:
         return None
     parsed_synced_date = parse_utc_date(synced_date)
@@ -199,7 +199,6 @@ def run_extract_task(
     storage=None,
     force=False,
     should_stop=lambda: False,
-    should_yield=lambda: False,
 ):
     config = load_validated_config(config_path, config_override)
     extract_cfg = config["extract"]
@@ -212,7 +211,7 @@ def run_extract_task(
     if effective_mode not in {"incremental", "full"}:
         raise ValueError(f"Chế độ không hợp lệ: {effective_mode!r}")
 
-    effective_run_date = (parse_utc_date(run_date_utc) or utc_today()).strftime("%Y-%m-%d")
+    effective_run_date = (parse_utc_date(run_date_utc) or get_utc_today()).strftime("%Y-%m-%d")
     parsed_start = parse_utc_date(start_date)
     parsed_end = parse_utc_date(end_date)
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
@@ -238,7 +237,7 @@ def run_extract_task(
 
         store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
         full = effective_mode == "full"
-        resume_cps = _prepare_extract_state(
+        resume_cps = prepare_extract_state(
             store, active_storage, entity, run_id, full, force, parsed_start, parsed_end, extract_logger
         )
         detail_cp = resume_cps.get("detail_fetch")
@@ -278,9 +277,8 @@ def run_extract_task(
             logger=extract_logger,
             force=force,
             should_stop=should_stop,
-            should_yield=should_yield,
         )
-        return _finalize_extract_result(
+        return finalize_extract_result(
             entity, run_id, result, active_storage, allow_zero, full=full
         )
 
@@ -309,7 +307,7 @@ def run_load_task(
 
     active_storage = storage if storage is not None else build_storage(config)
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
-    manifest = read_and_validate_manifest(
+    manifest = load_validated_manifest(
         active_storage, parquet_path, allow_zero_records=allow_zero, entity=entity, run_id=run_id
     )
 
@@ -320,7 +318,7 @@ def run_load_task(
 
     def execute_load(active_conn):
         store = StateStore(active_conn, metadata_schema=load_cfg["metadata_schema"])
-        parsed_synced_date = _resolve_load_synced_date(
+        parsed_synced_date = resolve_load_synced_date(
             store, entity, run_id, synced_date, update_watermark
         )
 

@@ -3,14 +3,14 @@ import unittest
 
 from tests.log_support import isolate_logs as setUpModule
 
-from src.load.connections import get_connection, init_metadata_and_targets
+from src.load.connections import get_connection, initialize_warehouse_schemas
 from src.load.state_store import StateStore
 
 
 class TestStoreWatermarkAndBatches(unittest.TestCase):
     def setUp(self):
         self.conn = get_connection()
-        init_metadata_and_targets(
+        initialize_warehouse_schemas(
             self.conn,
             target_schema="tmp_plan_bronze_t2",
             metadata_schema="tmp_plan_meta_t2",

@@ -31,7 +31,7 @@ extract:
     page_flush_interval: 5
     detail_batch_size: 100
   entities:
-    # Chọn chế độ chạy bằng default_mode. Chỉ API danh sách có endpoint riêng dùng strategy: full.
+
     movie_genres:
       strategy: full
       endpoint: /genre/movie/list

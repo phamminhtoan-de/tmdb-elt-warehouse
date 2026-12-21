@@ -20,12 +20,12 @@ INGESTION_LOGGER_NAME = "ingestion"
 INGESTION_LOG_FILENAME = "ingestion.log"
 
 
-class _SingleLineFormatter(logging.Formatter):
+class SingleLineFormatter(logging.Formatter):
     def format(self, record):
         return super().format(record).rstrip().replace("\r", "").replace("\n", r"\n")
 
 
-class _SafeRotatingFileHandler(RotatingFileHandler):
+class SafeRotatingFileHandler(RotatingFileHandler):
     def doRollover(self):
         try:
             super().doRollover()
@@ -71,14 +71,14 @@ def setup_logging(
     if logger.handlers:
         return logger
 
-    formatter = _SingleLineFormatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
+    formatter = SingleLineFormatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
     formatter.converter = time.gmtime
 
     target_dir = Path(log_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     log_path = target_dir / log_filename
 
-    file_handler = _SafeRotatingFileHandler(
+    file_handler = SafeRotatingFileHandler(
         filename=log_path,
         maxBytes=max_bytes,
         backupCount=backup_count,

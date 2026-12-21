@@ -6,20 +6,19 @@ DBT_BIN = "/opt/venvs/pipeline/bin/dbt"
 INGESTION_POOL = "tmdb_ingestion"
 
 INIT_TIMEOUT = timedelta(minutes=10)
-EXTRACT_TIMEOUT = timedelta(minutes=30)
 LOAD_TIMEOUT = timedelta(minutes=20)
 DBT_TIMEOUT = timedelta(minutes=30)
 
 RUN_ID_PATTERN = r"^$|^[A-Za-z0-9_.:=-]+$"
 
-_log = logging.getLogger("tmdb.dag")
+log = logging.getLogger("tmdb.dag")
 
 FAILURE_NOTIFIERS = []
 
 
 def log_failure_callback(context):
     ti = context.get("task_instance")
-    _log.error(
+    log.error(
         "TMDB task FAILED | dag=%s | task=%s | run=%s | try=%s | map_index=%s",
         getattr(ti, "dag_id", None),
         getattr(ti, "task_id", None),
@@ -31,10 +30,10 @@ def log_failure_callback(context):
         try:
             notifier(context)
         except Exception:
-            _log.exception("Notifier %r lỗi, bỏ qua", notifier)
+            log.exception("Notifier %r lỗi, bỏ qua", notifier)
 
 
-def dbt_build_cmd(select, target_name, indirect_selection="cautious"):
+def build_dbt_command(select, target_name, indirect_selection="cautious"):
     return (
         f"{DBT_BIN} build "
         "--project-dir /opt/tmdb/dbt_transform "

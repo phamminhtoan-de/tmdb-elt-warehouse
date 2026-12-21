@@ -11,8 +11,8 @@ from src.extract.extractor import (
     extract_entity,
     split_date_chunks,
 )
-from src.extract.minio_writer import run_prefix
-from src.common.parquet import PARQUET_SCHEMA, make_record, read_parquet_bytes, records_to_parquet_bytes
+from src.extract.minio_writer import build_run_prefix
+from src.common.parquet import PARQUET_SCHEMA, make_record, read_parquet_bytes, convert_records_to_parquet_bytes
 from src.common.validators import ExtractValidationError, validate_run_parquet_dataset
 from tests.fake_storage import FakeMinioStorage
 
@@ -88,7 +88,7 @@ class InMemoryStateStore:
 class TestExtractorMinioAndResume(unittest.TestCase):
     def test_run_prefix_preserves_distinct_ids(self):
         ids = ["run 1", "run_1", "run/1", "run%201", "_run_1_"]
-        self.assertEqual(len({run_prefix("movies", value) for value in ids}), len(ids))
+        self.assertEqual(len({build_run_prefix("movies", value) for value in ids}), len(ids))
 
     def test_missing_checkpoint_object_blocks_resume(self):
         for status in ["IN_PROGRESS", "COMPLETED"]:
@@ -235,24 +235,24 @@ class TestExtractorMinioAndResume(unittest.TestCase):
         )
         self.assertEqual(res_404["record_count"], 1)
 
-        raw_bytes, _ = records_to_parquet_bytes([make_record(None, None, "b1", is_deleted=True)])
+        raw_bytes, _ = convert_records_to_parquet_bytes([make_record(None, None, "b1", is_deleted=True)])
         table = read_parquet_bytes(raw_bytes)
         self.assertEqual(table.schema, PARQUET_SCHEMA)
 
-    @patch("src.extract.extractor.export_rows", return_value=[(42, 1.0)])
-    def test_full_mode_uses_id_exports_and_detail_endpoints(self, export_rows):
+    @patch("src.extract.extractor.fetch_export_rows", return_value=[(42, 1.0)])
+    def test_full_mode_uses_id_exports_and_detail_endpoints(self, fetch_export_rows):
         cfg = load_ingestion_config()
         for entity, endpoint in (("movies", "/movie/42"), ("tv", "/tv/42"), ("people", "/person/42")):
             with self.subTest(entity=entity):
                 api = FakeApiClient()
                 store = Mock()
-                store.latest_full.return_value = None
+                store.get_latest_full_checkpoint.return_value = None
                 store.get_checkpoint.return_value = None
                 store.get_extract_batches.return_value = {}
                 result = extract_entity(
                     entity, "run_full", "2026-12-08", cfg, api, store, None, "full", FakeMinioStorage(),
                 )
-                self.assertEqual(export_rows.call_args.args[0], entity)
+                self.assertEqual(fetch_export_rows.call_args.args[0], entity)
                 self.assertEqual([path for path, _ in api.calls], [endpoint])
                 self.assertEqual(result["record_count"], 1)
 

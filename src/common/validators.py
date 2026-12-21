@@ -78,7 +78,7 @@ def is_string_type(arrow_type):
     return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
 
 
-_ARROW_TYPE_CHECKERS = {
+ARROW_TYPE_CHECKERS = {
     pa.int64(): (pa.types.is_int64, "int64"),
     pa.string(): (is_string_type, "string"),
     pa.bool_(): (pa.types.is_boolean, "bool"),
@@ -94,7 +94,7 @@ def validate_parquet_table(table, expected_count=None, allow_zero_records=True, 
 
     schema = table.schema
     for field in PARQUET_SCHEMA:
-        checker, type_label = _ARROW_TYPE_CHECKERS[field.type]
+        checker, type_label = ARROW_TYPE_CHECKERS[field.type]
         if not checker(schema.field(field.name).type):
             raise ParquetValidationError(f"Cột '{field.name}' phải là {type_label} tại {label}")
 
@@ -109,7 +109,7 @@ def validate_parquet_table(table, expected_count=None, allow_zero_records=True, 
     return num_rows
 
 
-def read_and_validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
+def load_validated_parquet_table(data, expected_count=None, allow_zero_records=True, label="parquet"):
     try:
         table = pq.read_table(pa.BufferReader(data))
     except Exception as exc:
@@ -125,7 +125,7 @@ def read_and_validate_parquet_bytes(data, expected_count=None, allow_zero_record
 
 
 def validate_parquet_bytes(data, expected_count=None, allow_zero_records=True, label="parquet"):
-    _, num_rows = read_and_validate_parquet_bytes(
+    _, num_rows = load_validated_parquet_table(
         data,
         expected_count=expected_count,
         allow_zero_records=allow_zero_records,
@@ -166,7 +166,7 @@ def validate_manifest_structure(manifest, allow_zero_records=True, entity=None, 
     return manifest
 
 
-def read_and_validate_manifest(storage, run_uri, allow_zero_records=True, entity=None, run_id=None):
+def load_validated_manifest(storage, run_uri, allow_zero_records=True, entity=None, run_id=None):
     if storage is None:
         raise ParquetValidationError("Thiếu MinioStorage để đọc manifest từ MinIO")
     bucket, prefix = parse_s3_uri(run_uri)
@@ -195,7 +195,7 @@ def read_and_validate_manifest(storage, run_uri, allow_zero_records=True, entity
 
 
 def validate_run_parquet_dataset(storage, run_uri, expected_count=None, allow_zero_records=True, entity=None, run_id=None):
-    manifest = read_and_validate_manifest(
+    manifest = load_validated_manifest(
         storage,
         run_uri,
         allow_zero_records=allow_zero_records,

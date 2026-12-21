@@ -18,7 +18,7 @@ from src.extract.minio_writer import (
     mark_extract_batch_failed,
     reuse_completed_part,
     run_batched_fetch_minio,
-    run_prefix,
+    build_run_prefix,
     save_changed_ids_object,
     upload_verified_part,
     write_detail_part,
@@ -28,7 +28,7 @@ from src.logger import get_ingestion_logger, log_event
 from src.common.parquet import make_record
 from src.common.validators import (
     ExtractValidationError,
-    read_and_validate_manifest,
+    load_validated_manifest,
     validate_changes_page,
     validate_genres_response,
     validate_json_object,
@@ -39,7 +39,7 @@ EXPORT_NAMES = {"movies": "movie", "tv": "tv_series", "people": "person"}
 
 
 @dataclass(frozen=True)
-class _ExtractContext:
+class ExtractContext:
     entity: str
     run_id: str
     prefix: str
@@ -51,7 +51,7 @@ class _ExtractContext:
     logger: Any
 
 
-def utc_today():
+def get_utc_today():
     return datetime.now(timezone.utc).date()
 
 
@@ -80,7 +80,7 @@ def compute_date_window(
     end_date_override=None,
     today_utc=None,
 ):
-    end_date = parse_utc_date(end_date_override) or parse_utc_date(today_utc) or utc_today()
+    end_date = parse_utc_date(end_date_override) or parse_utc_date(today_utc) or get_utc_today()
     explicit_start = parse_utc_date(start_date_override)
 
     if explicit_start is not None:
@@ -162,7 +162,7 @@ def restore_change_list_state(
     return seen_ids, locked_batch_size, (cached, locked_batch_size)
 
 
-def _flush_change_list_checkpoint(
+def flush_change_list_checkpoint(
     storage,
     state_store,
     changed_ids_key,
@@ -194,7 +194,7 @@ def _flush_change_list_checkpoint(
     )
 
 
-def _fetch_chunk_pages(
+def fetch_chunk_pages(
     ctx,
     changes_endpoint,
     chunk_idx,
@@ -224,7 +224,7 @@ def _fetch_chunk_pages(
         reached_end = page >= total_pages
 
         if page % flush_interval == 0 or reached_end:
-            _flush_change_list_checkpoint(
+            flush_change_list_checkpoint(
                 storage=ctx.storage,
                 state_store=ctx.store,
                 changed_ids_key=changed_ids_key,
@@ -276,7 +276,7 @@ def fetch_changed_ids(
     for chunk_idx in range(start_chunk, len(date_chunks)):
         chunk_start, chunk_end = date_chunks[chunk_idx]
         start_page = resume_page if chunk_idx == start_chunk else 1
-        _fetch_chunk_pages(
+        fetch_chunk_pages(
             ctx, changes_endpoint, chunk_idx, chunk_start, chunk_end, start_page,
             include_adult, flush_interval, seen_ids, locked_batch_size,
             changed_ids_key, window_start_date, window_end_date,
@@ -505,7 +505,7 @@ def extract_incremental_changes(
     }
 
 
-def export_rows(entity, day, timeout):
+def fetch_export_rows(entity, day, timeout):
     name = EXPORT_NAMES[entity]
     url = f"https://files.tmdb.org/p/exports/{name}_ids_{day:%m_%d_%Y}.json.gz"
     with requests.get(url, stream=True, timeout=timeout) as response:
@@ -530,7 +530,7 @@ def freeze_ids(storage, prefix, entity, day, cfg, should_stop):
         db.execute("CREATE TABLE ids (id INTEGER PRIMARY KEY, score REAL)")
         for attempt in range(2):
             try:
-                for i, row in enumerate(export_rows(entity, day, cfg.get("api", {}).get("timeout_seconds", 15))):
+                for i, row in enumerate(fetch_export_rows(entity, day, cfg.get("api", {}).get("timeout_seconds", 15))):
                     if i % 10000 == 0 and should_stop():
                         return None
                     db.execute("INSERT INTO ids VALUES (?,?) ON CONFLICT(id) DO UPDATE "
@@ -555,7 +555,7 @@ def freeze_ids(storage, prefix, entity, day, cfg, should_stop):
         return index
 
 
-def read_index(storage, uri, entity):
+def read_full_ids_index(storage, uri, entity):
     bucket, key = parse_s3_uri(uri)
     if bucket != storage.bucket or not key.startswith(entity + "/run_id=") or not key.endswith("/full_ids.json"):
         raise ExtractValidationError(f"Invalid full checkpoint: {uri}")
@@ -566,7 +566,7 @@ def read_index(storage, uri, entity):
     return index, key.rsplit("/", 1)[0] + "/"
 
 
-def _log_full_progress(logger, started, entity, run_id, status, done=None, total=None, **details):
+def log_full_progress(logger, started, entity, run_id, status, done=None, total=None, **details):
     if total:
         details.update(progress=f"{done}/{total}", percent=f"{100 * done / total:.2f}%")
     log_event(logger, status, entity=entity, run_id=run_id, mode="full",
@@ -574,7 +574,7 @@ def _log_full_progress(logger, started, entity, run_id, status, done=None, total
 
 
 @dataclass(frozen=True)
-class _FullSession:
+class FullSession:
     entity: str
     run_id: str
     prefix: str
@@ -591,7 +591,7 @@ class _FullSession:
     logger: Any
 
     def log(self, status, done=None, total=None, **details):
-        _log_full_progress(
+        log_full_progress(
             self.logger, self.started, self.entity, self.run_id, status,
             done=done, total=total, **details,
         )
@@ -613,17 +613,15 @@ class _FullSession:
             has_remaining_ids=done < total,
             record_count=0,
             soft_deleted_count=0,
-            load_ids=self.store.pending_full_runs(self.entity, self.index_uri),
+            load_ids=self.store.get_pending_full_runs(self.entity, self.index_uri),
         ) | extra
         status = "STOPPED" if done < total else "COMPLETED"
-        if data.get("deferred"):
-            status = "DEFERRED"
         self.log(status, done, total, remaining_ids=total - done)
         return data
 
 
-def _resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started):
-    latest = store.latest_full(entity)
+def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started):
+    latest = store.get_latest_full_checkpoint(entity)
     current = store.get_checkpoint(run_id, entity, "full_ids")
     if current and latest["run_id"] != run_id:
         raise ValueError("Run ID cũ, hãy dùng run_id mới để tiếp tục full")
@@ -631,7 +629,7 @@ def _resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, 
         current = latest
         run_id = current["run_id"]
 
-    prefix = run_prefix(entity, run_id)
+    prefix = build_run_prefix(entity, run_id)
     uri = storage.build_uri(prefix)
     if not current and storage.exists(prefix + "_SUCCESS"):
         raise ValueError(f"Run ID đã tồn tại trên MinIO: {run_id}. Hãy chọn run_id mới.")
@@ -639,22 +637,22 @@ def _resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, 
     if current or (latest and not force):
         previous = current or latest
         index_uri = previous["parquet_path"]
-        index, page_prefix = read_index(storage, index_uri, entity)
+        index, page_prefix = read_full_ids_index(storage, index_uri, entity)
         start = previous["chunk_index"]
     else:
         if should_stop():
-            _log_full_progress(logger, started, entity, run_id, "STOPPED")
+            log_full_progress(logger, started, entity, run_id, "STOPPED")
             return None, {"run_id": run_id, "load_ids": [], "stopped": True}
         page_prefix = prefix
-        _log_full_progress(logger, started, entity, run_id, "STARTED", phase="index")
+        log_full_progress(logger, started, entity, run_id, "STARTED", phase="index")
         index = freeze_ids(storage, prefix, entity, run_date, cfg, should_stop)
         if index is None:
-            _log_full_progress(logger, started, entity, run_id, "STOPPED", phase="index")
+            log_full_progress(logger, started, entity, run_id, "STOPPED", phase="index")
             return None, {"run_id": run_id, "load_ids": [], "stopped": True}
         index_uri = storage.build_uri(prefix + "full_ids.json")
         start = 0
 
-    session = _FullSession(
+    session = FullSession(
         entity=entity,
         run_id=run_id,
         prefix=prefix,
@@ -673,7 +671,7 @@ def _resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, 
     return session, None
 
 
-def _fetch_full_batches(session, existing, part_spec, should_stop, should_yield):
+def fetch_full_batches(session, existing, part_spec, should_stop):
     total = session.index["total"]
     size = session.index["batch_size"]
     page_size = session.index["page_size"]
@@ -695,8 +693,6 @@ def _fetch_full_batches(session, existing, part_spec, should_stop, should_yield)
             resuming = False
         if should_stop():
             break
-        if should_yield():
-            return True, pos, parts
         if page_number != pos // page_size:
             page_number = pos // page_size
             page = session.storage.get_json(f"{session.page_prefix}ids-{page_number:06d}.json")
@@ -707,14 +703,14 @@ def _fetch_full_batches(session, existing, part_spec, should_stop, should_yield)
         parts.append(write_detail_part(part_spec, ids, number, key))
         pos += len(ids)
         session.log("RUNNING", pos, total, batch=number)
-    return False, pos, parts
+    return pos, parts
 
 
 def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn, logger,
-                     *, pool, force=False, should_stop=lambda: False, should_yield=lambda: False):
+                     *, pool, force=False, should_stop=lambda: False):
     started = monotonic()
     cfg = config["extract"]
-    session, stopped_result = _resolve_full_session(
+    session, stopped_result = resolve_full_session(
         entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started
     )
     if stopped_result is not None:
@@ -729,7 +725,7 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
     existing = store.get_extract_batches(session.run_id, entity)
     if storage.exists(session.prefix + "_SUCCESS"):
         session.log("RESUMED", phase="manifest")
-        manifest = read_and_validate_manifest(
+        manifest = load_validated_manifest(
             storage, session.uri, entity=entity, run_id=session.run_id
         )
         if manifest.get("mode") != "full":
@@ -751,11 +747,9 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
             logger=logger,
             pool=pool,
         )
-        deferred, pos, parts = _fetch_full_batches(
-            session, existing, part_spec, should_stop, should_yield
+        pos, parts = fetch_full_batches(
+            session, existing, part_spec, should_stop
         )
-        if deferred:
-            return session.build_result(pos, deferred=True)
         if not parts:
             return session.build_result(pos, stopped=True)
         if existing:
@@ -794,7 +788,6 @@ def extract_entity(
     logger=None,
     force=False,
     should_stop=lambda: False,
-    should_yield=lambda: False,
 ):
     log = logger or get_ingestion_logger("extract")
     extract_cfg = config["extract"]
@@ -806,12 +799,12 @@ def extract_entity(
     storage_cfg = extract_cfg.get("storage") or {}
     compression = storage_cfg.get("compression", "snappy")
 
-    normalized_run_date = (parse_utc_date(run_date_utc) or utc_today()).isoformat()
-    prefix = run_prefix(entity, run_id)
+    normalized_run_date = (parse_utc_date(run_date_utc) or get_utc_today()).isoformat()
+    prefix = build_run_prefix(entity, run_id)
 
     strategy = entity_cfg["strategy"]
-    default_end = parse_utc_date(end_date_override) or parse_utc_date(normalized_run_date) or utc_today()
-    ctx = _ExtractContext(
+    default_end = parse_utc_date(end_date_override) or parse_utc_date(normalized_run_date) or get_utc_today()
+    ctx = ExtractContext(
         entity=entity,
         run_id=run_id,
         prefix=prefix,
@@ -837,7 +830,7 @@ def extract_entity(
             return extract_full_ids(
                 entity, run_id, parse_utc_date(normalized_run_date), config, state_store,
                 storage, fetch, log, pool=pool, force=force,
-                should_stop=should_stop, should_yield=should_yield,
+                should_stop=should_stop,
             )
     if strategy == "incremental":
         return extract_incremental_changes(

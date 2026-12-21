@@ -7,7 +7,7 @@ from typing import Any, Callable
 import time
 from urllib.parse import unquote
 
-from src.extract.minio_writer import run_prefix
+from src.extract.minio_writer import build_run_prefix
 
 from src.config.settings import (
     TMDB_ACCESS_TOKEN,
@@ -24,14 +24,15 @@ from src.load.connections import (
     parse_retry_config,
     release_entity_lock,
     try_acquire_entity_lock,
+    wait_for_entity_lock,
 )
 from src.logger import get_ingestion_logger, log_event
 from src.load.state_store import StateStore
-from src.pipeline.tasks import build_storage, init_db_task, reset_extract, run_extract_task, run_load_task
+from src.pipeline.tasks import build_storage, initialize_database_task, reset_extract, run_extract_task, run_load_task
 from src.extract.extractor import parse_utc_date
-from src.common.validators import read_and_validate_manifest
+from src.common.validators import load_validated_manifest
 
-_RUN_KEY_RE = re.compile(r"^(?P<entity>[^/]+)/run_id=(?P<run_id>[^/]+)/_SUCCESS$")
+RUN_KEY_RE = re.compile(r"^(?P<entity>[^/]+)/run_id=(?P<run_id>[^/]+)/_SUCCESS$")
 
 
 def split_csv(values):
@@ -48,7 +49,7 @@ def discover_runs(storage, entity, run_ids=None, from_date=None, to_date=None):
     wanted = set(run_ids or [])
     items = []
     for key, last_modified in storage.list_success_markers(f"{entity}/"):
-        match = _RUN_KEY_RE.match(key)
+        match = RUN_KEY_RE.match(key)
         if match is None or match.group("entity") != entity:
             continue
         run_id = unquote(match.group("run_id"))
@@ -63,7 +64,7 @@ def discover_runs(storage, entity, run_ids=None, from_date=None, to_date=None):
             {
                 "entity": entity,
                 "run_id": run_id,
-                "parquet_path": storage.build_uri(run_prefix(entity, run_id)),
+                "parquet_path": storage.build_uri(build_run_prefix(entity, run_id)),
                 "end_date": None,
                 "last_modified": last_modified,
             }
@@ -72,7 +73,7 @@ def discover_runs(storage, entity, run_ids=None, from_date=None, to_date=None):
     return items
 
 
-def _resolve_load_parquet_path(conn, metadata_schema, run_id, entity):
+def resolve_load_parquet_path(conn, metadata_schema, run_id, entity):
     store = StateStore(conn, metadata_schema=metadata_schema)
     cp = store.get_checkpoint(run_id, entity, "detail_fetch")
     if cp and cp.get("parquet_path"):
@@ -83,7 +84,7 @@ def _resolve_load_parquet_path(conn, metadata_schema, run_id, entity):
     )
 
 
-def _safe_close_conn(conn):
+def close_connection_safely(conn):
     if conn is not None:
         try:
             conn.close()
@@ -91,14 +92,14 @@ def _safe_close_conn(conn):
             pass
 
 
-def _ensure_live_conn(conn, retry_config, logger):
+def ensure_live_connection(conn, retry_config, logger):
     if is_connection_alive(conn):
         return conn
-    _safe_close_conn(conn)
+    close_connection_safely(conn)
     return get_connection(retry_config=retry_config, logger=logger)
 
 
-def _run_load_on_state(
+def run_load_on_state(
     state,
     pipeline_name,
     entity,
@@ -123,16 +124,15 @@ def _run_load_on_state(
     for attempt in range(max_retries + 1):
         try:
             if not state.lock_held:
-                if not try_acquire_entity_lock(state.conn, pipeline_name, entity):
+                if not state.acquire_lock(pipeline_name, entity, load_logger):
                     load_logger.warning(
                         "entity=%s | run_id=%s | status=BUSY | reason=lock_not_reacquired",
                         entity,
                         run_id,
                     )
                     return None, "BUSY"
-                state.lock_held = True
             if resolve_parquet_from_checkpoint or not current_parquet:
-                current_parquet = _resolve_load_parquet_path(
+                current_parquet = resolve_load_parquet_path(
                     conn=state.conn,
                     metadata_schema=load_cfg["metadata_schema"],
                     run_id=run_id,
@@ -151,7 +151,7 @@ def _run_load_on_state(
             )
             return load_res, "SUCCESS"
         except RETRYABLE_DB_ERRORS as exc:
-            _safe_close_conn(state.conn)
+            close_connection_safely(state.conn)
             state.conn = None
             state.lock_held = False
             if attempt >= max_retries:
@@ -176,13 +176,13 @@ def _run_load_on_state(
             state.conn = get_connection(retry_config=retry_cfg, logger=load_logger)
         except BaseException:
             if state.conn is not original_conn:
-                _safe_close_conn(state.conn)
+                close_connection_safely(state.conn)
                 state.conn = None
                 state.lock_held = False
             raise
 
 
-def _run_load_with_session_lock(
+def run_load_with_session_lock(
     conn,
     pipeline_name,
     entity,
@@ -196,8 +196,8 @@ def _run_load_with_session_lock(
     replace=False,
     update_watermark=True,
 ):
-    state = _SessionState(conn=conn, lock_held=True)
-    load_res, status = _run_load_on_state(
+    state = SessionState(conn=conn, lock_held=True)
+    load_res, status = run_load_on_state(
         state,
         pipeline_name,
         entity,
@@ -226,17 +226,25 @@ class Options:
     replace: bool = False
     no_watermark: bool = False
     should_stop: Callable[[], bool] | None = None
-    should_yield: Callable[[], bool] | None = None
 
 
 @dataclass
-class _SessionState:
+class SessionState:
     conn: object = None
     lock_held: bool = False
+    lock_wait_seconds: int = 0
+
+    def acquire_lock(self, pipeline_name, entity, logger):
+        self.lock_held = try_acquire_entity_lock(self.conn, pipeline_name, entity)
+        if not self.lock_held and self.lock_wait_seconds > 0:
+            logger.info("entity=%s | status=WAITING | reason=lock_held | timeout_s=%d",
+                        entity, self.lock_wait_seconds)
+            self.lock_held = wait_for_entity_lock(self.conn, pipeline_name, entity, self.lock_wait_seconds)
+        return self.lock_held
 
 
 @dataclass(frozen=True)
-class _RunContext:
+class RunContext:
     command: str
     pipeline_name: str
     config: dict
@@ -253,10 +261,10 @@ class _RunContext:
 
 
 @contextmanager
-def _entity_session_lock(state, ctx, entity, busy_logger, results):
+def acquire_entity_session_lock(state, ctx, entity, busy_logger, results):
     retry_cfg = ctx.config["load"].get("retry")
-    state.conn = _ensure_live_conn(state.conn, retry_cfg, ctx.load_logger)
-    if not try_acquire_entity_lock(state.conn, ctx.pipeline_name, entity):
+    state.conn = ensure_live_connection(state.conn, retry_cfg, ctx.load_logger)
+    if not state.acquire_lock(ctx.pipeline_name, entity, busy_logger):
         results[entity] = {"status": "BUSY", "entity": entity, "run_id": ctx.run_id}
         busy_logger.warning(
             "entity=%s | run_id=%s | status=BUSY | reason=lock_held",
@@ -265,7 +273,6 @@ def _entity_session_lock(state, ctx, entity, busy_logger, results):
         )
         yield False
         return
-    state.lock_held = True
     try:
         yield True
     finally:
@@ -274,8 +281,8 @@ def _entity_session_lock(state, ctx, entity, busy_logger, results):
             state.lock_held = False
 
 
-def _execute_full_all(entities, args, config, initialize):
-    extracted = execute("extract", entities, args, config=config, initialize=initialize)
+def execute_full_pipeline(entities, args, config, initialize):
+    extracted = execute_pipeline("extract", entities, args, config=config, initialize=initialize)
     if any(result["status"] != "SUCCESS" for result in extracted.values()):
         return extracted
     for entity, result in extracted.items():
@@ -283,7 +290,7 @@ def _execute_full_all(entities, args, config, initialize):
         ids = ext.get("load_ids", [ext["run_id"]])
         if not ids:
             continue
-        loaded = execute("load", [entity], Options(no_watermark=True),
+        loaded = execute_pipeline("load", [entity], Options(no_watermark=True),
                          config=config, initialize=False, planned_ids=ids)
         result["loads"] = loaded
         if any(item["status"] != "SUCCESS" for item in loaded.values()):
@@ -291,10 +298,10 @@ def _execute_full_all(entities, args, config, initialize):
     return extracted
 
 
-def _load_one_pending_batch(state, ctx, item, results):
+def load_one_pending_batch(state, ctx, item, results):
     item_key = f"{item['entity']}:{item['run_id']}"
     try:
-        load_res, status = _run_load_on_state(
+        load_res, status = run_load_on_state(
             state=state,
             pipeline_name=ctx.pipeline_name,
             entity=item["entity"],
@@ -336,16 +343,16 @@ def _load_one_pending_batch(state, ctx, item, results):
     return False
 
 
-def _execute_batch_loads(state, ctx, entities, planned_ids, results):
+def execute_batch_loads(state, ctx, entities, planned_ids, results):
     for entity in entities:
-        with _entity_session_lock(state, ctx, entity, ctx.load_logger, results) as acquired:
+        with acquire_entity_session_lock(state, ctx, entity, ctx.load_logger, results) as acquired:
             if not acquired:
                 continue
             pending_items = [
                 {
                     "entity": entity,
                     "run_id": rid,
-                    "parquet_path": ctx.storage.build_uri(run_prefix(entity, rid)),
+                    "parquet_path": ctx.storage.build_uri(build_run_prefix(entity, rid)),
                 }
                 for rid in planned_ids
             ]
@@ -358,14 +365,14 @@ def _execute_batch_loads(state, ctx, entities, planned_ids, results):
                 entity, len(pending_items),
             )
             for item in pending_items:
-                if _load_one_pending_batch(state, ctx, item, results):
+                if load_one_pending_batch(state, ctx, item, results):
                     break
 
 
-def _execute_entity_step(state, ctx, entity, results):
+def execute_entity_step(state, ctx, entity, results):
     load_cfg = ctx.config["load"]
     try:
-        with _entity_session_lock(state, ctx, entity, ctx.command_logger, results) as acquired:
+        with acquire_entity_session_lock(state, ctx, entity, ctx.command_logger, results) as acquired:
             if not acquired:
                 return False
 
@@ -391,7 +398,6 @@ def _execute_entity_step(state, ctx, entity, results):
                     storage=ctx.storage,
                     force=ctx.args.force,
                     should_stop=ctx.args.should_stop or (lambda: False),
-                    should_yield=ctx.args.should_yield or (lambda: False),
                 )
                 results[entity] = {"status": "SUCCESS", "extract": ext_res}
                 if ctx.full or ctx.command == "extract":
@@ -400,10 +406,10 @@ def _execute_entity_step(state, ctx, entity, results):
                     state.lock_held = False
                     raise RuntimeError(f"Mất session giữ khóa sau extract {entity} ({ctx.run_id})")
 
-            path = ext_res["parquet_path"] if ext_res else _resolve_load_parquet_path(
+            path = ext_res["parquet_path"] if ext_res else resolve_load_parquet_path(
                 state.conn, load_cfg["metadata_schema"], ctx.run_id, entity
             )
-            load_res, status = _run_load_on_state(
+            load_res, status = run_load_on_state(
                 state=state,
                 pipeline_name=ctx.pipeline_name,
                 entity=entity,
@@ -435,7 +441,7 @@ def _execute_entity_step(state, ctx, entity, results):
     return False
 
 
-def execute(command, entities, args, *, config=None, initialize=True, planned_ids=None):
+def execute_pipeline(command, entities, args, *, config=None, initialize=True, planned_ids=None, lock_wait_seconds=0):
     if command not in {"init", "reset", "extract", "load", "all"}:
         raise ValueError(f"Unknown operation: {command}")
     config = config or load_ingestion_config()
@@ -443,7 +449,7 @@ def execute(command, entities, args, *, config=None, initialize=True, planned_id
     mode = args.mode or config["extract"]["default_mode"]
     full = command in {"extract", "all"} and mode == "full"
     if full and command == "all":
-        return _execute_full_all(entities, args, config, initialize)
+        return execute_full_pipeline(entities, args, config, initialize)
 
     pipeline_name = (config.get("pipeline") or {}).get("name") or "tmdb_elt_pipeline"
     extract_cfg = config["extract"]
@@ -458,7 +464,7 @@ def execute(command, entities, args, *, config=None, initialize=True, planned_id
     command_logger = load_logger if command == "load" else extract_logger
     started = time.monotonic()
 
-    state = _SessionState()
+    state = SessionState(lock_wait_seconds=lock_wait_seconds)
     api_client = None
     results = {}
 
@@ -467,7 +473,7 @@ def execute(command, entities, args, *, config=None, initialize=True, planned_id
         storage = build_storage(config)
 
         if command == "init" or initialize:
-            init_info = init_db_task(conn=state.conn, config_override=config, storage=storage)
+            init_info = initialize_database_task(conn=state.conn, config_override=config, storage=storage)
         if command == "init":
             load_logger.info(
                 "command=init | status=COMPLETED | target_schema=%s | metadata_schema=%s | bucket=%s",
@@ -485,7 +491,7 @@ def execute(command, entities, args, *, config=None, initialize=True, planned_id
                 logger=extract_logger,
             )
 
-        ctx = _RunContext(
+        ctx = RunContext(
             command=command,
             pipeline_name=pipeline_name,
             config=config,
@@ -508,33 +514,31 @@ def execute(command, entities, args, *, config=None, initialize=True, planned_id
             )
 
         if command == "load" and planned_ids is not None:
-            _execute_batch_loads(state, ctx, entities, planned_ids, results)
-            _log_summary(load_logger, command, run_id, results, started)
+            execute_batch_loads(state, ctx, entities, planned_ids, results)
+            log_summary(load_logger, command, run_id, results, started)
             return results
 
         for entity in entities:
             if full and results and args.should_stop and args.should_stop():
                 break
-            if _execute_entity_step(state, ctx, entity, results):
+            if execute_entity_step(state, ctx, entity, results):
                 break
 
-        _log_summary(command_logger, command, run_id, results, started, len(entities))
+        log_summary(command_logger, command, run_id, results, started, len(entities))
         return results
     finally:
         if api_client is not None:
             api_client.close()
-        _safe_close_conn(state.conn)
+        close_connection_safely(state.conn)
 
 
-def _log_summary(logger, command, run_id, results, started, expected=None):
+def log_summary(logger, command, run_id, results, started, expected=None):
     counts = Counter()
     for result in results.values():
         extract = result.get("extract") or {}
         status = result["status"]
         if status == "SUCCESS":
-            if extract.get("deferred"):
-                status = "DEFERRED"
-            elif extract.get("stopped"):
+            if extract.get("stopped"):
                 status = "STOPPED"
             elif extract.get("has_remaining_ids"):
                 status = "PARTIAL"
@@ -549,17 +553,17 @@ def _log_summary(logger, command, run_id, results, started, expected=None):
         run_id = batch.get("run_id", run_id)
     entities = ",".join(dict.fromkeys(key.split(":", 1)[0] for key in results))
     logger.info(
-        "command=%s | entities=%s | run_id=%s | event=SUMMARY | completed=%d | deferred=%d | stopped=%d | "
+        "command=%s | entities=%s | run_id=%s | event=SUMMARY | completed=%d | stopped=%d | "
         "partial=%d | skipped=%d | busy=%d | failed=%d | dry_run=%d | unstarted=%d | elapsed_s=%.2f",
-        command, entities, run_id, counts["COMPLETED"], counts["DEFERRED"], counts["STOPPED"],
+        command, entities, run_id, counts["COMPLETED"], counts["STOPPED"],
         counts["PARTIAL"], counts["SKIPPED"], counts["BUSY"], counts["FAILED"],
         counts["DRY_RUN"], (expected or len(results)) - len(results), time.monotonic() - started,
     )
 
 
 def execute_step(command, entity=None, *, planned_ids=None, **options):
-    result = execute(command, [entity] if entity else [], Options(**options),
-                     initialize=False, planned_ids=planned_ids)
+    result = execute_pipeline(command, [entity] if entity else [], Options(**options),
+                     initialize=False, planned_ids=planned_ids, lock_wait_seconds=300 if command == "load" else 0)
     if command == "init":
         return
     failures = {k: v for k, v in result.items() if v["status"] != "SUCCESS"}
@@ -579,14 +583,14 @@ def scan_entity(entity, plan):
     conn = get_connection(retry_config=config["load"].get("retry"), logger=log)
     try:
         store = StateStore(conn, config["load"]["metadata_schema"])
-        done = store.successful_runs(entity, matched)
+        done = store.get_successful_runs(entity, matched)
         ids = []
         for item in items:
             rid = item["run_id"]
             if rid in done and not plan["replace"]:
                 log_event(log, "SKIPPED", entity=entity, run_id=rid, mode="scan", reason="already_loaded")
                 continue
-            manifest = read_and_validate_manifest(storage, item["parquet_path"], entity=entity, run_id=rid)
+            manifest = load_validated_manifest(storage, item["parquet_path"], entity=entity, run_id=rid)
             if manifest.get("mode") != "full" and plan["update_watermark"] and not plan["synced_date"]:
                 checkpoint = store.get_checkpoint(rid, entity, "detail_fetch") or {}
                 if not checkpoint.get("end_date"):
@@ -597,4 +601,4 @@ def scan_entity(entity, plan):
         log.info("entity=%s | event=SUMMARY | matched=%d | planned=%d", entity, len(matched), len(ids))
         return {"entity": entity, "matched": matched if plan["run_ids"] else [], "ids": ids}
     finally:
-        _safe_close_conn(conn)
+        close_connection_safely(conn)

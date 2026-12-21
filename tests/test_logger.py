@@ -7,11 +7,11 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from src.logger import _SafeRotatingFileHandler, setup_logging, get_ingestion_logger
+from src.logger import SafeRotatingFileHandler, setup_logging, get_ingestion_logger
 from tests.log_support import isolate_logs as setUpModule
 
 
-def _write_logs(folder, worker, ready):
+def write_logs(folder, worker, ready):
     logger = setup_logging("worker", "shared.log", log_dir=folder, max_bytes=650,
                            backup_count=50, console_level=logging.ERROR)
     ready.wait(timeout=20)
@@ -24,7 +24,7 @@ class TestLogger(unittest.TestCase):
         ctx = multiprocessing.get_context("spawn")
         with tempfile.TemporaryDirectory() as tmp:
             barrier = ctx.Barrier(3)
-            processes = [ctx.Process(target=_write_logs, args=(tmp, n, barrier)) for n in range(3)]
+            processes = [ctx.Process(target=write_logs, args=(tmp, n, barrier)) for n in range(3)]
             for process in processes:
                 process.start()
             try:
@@ -46,7 +46,7 @@ class TestLogger(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "locked.log"
             path.write_text("existing\n", encoding="utf-8")
-            handler = _SafeRotatingFileHandler(path, maxBytes=1, backupCount=1, delay=True)
+            handler = SafeRotatingFileHandler(path, maxBytes=1, backupCount=1, delay=True)
             with patch.object(handler, "rotate", side_effect=PermissionError):
                 handler.handle(logging.makeLogRecord({"msg": "next"}))
             handler.close()
@@ -81,7 +81,7 @@ class TestLogger(unittest.TestCase):
                 content = log_file.read_text(encoding="utf-8")
                 self.assertIn("hello from airflow context", content)
                 self.assertTrue(
-                    any(isinstance(h, _SafeRotatingFileHandler) for h in logger.handlers)
+                    any(isinstance(h, SafeRotatingFileHandler) for h in logger.handlers)
                 )
                 for handler in list(logger.handlers):
                     handler.close()

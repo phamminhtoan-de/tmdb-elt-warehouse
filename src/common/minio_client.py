@@ -62,7 +62,7 @@ class MinioStorage:
     def build_uri(self, key_or_prefix):
         return f"s3://{self.bucket}/{str(key_or_prefix).lstrip('/')}"
 
-    def _sync_lifecycle_rule(self, target_days, prefix=""):
+    def sync_lifecycle_rule(self, target_days, prefix=""):
         normalized_prefix = str(prefix or "").lstrip("/")
         target_rule_id = (
             "expire-raw-objects"
@@ -108,7 +108,7 @@ class MinioStorage:
         if retention_days is None or int(retention_days) <= 0:
             return
 
-        self._sync_lifecycle_rule(int(retention_days), prefix=prefix)
+        self.sync_lifecycle_rule(int(retention_days), prefix=prefix)
 
     def put_bytes(self, object_key, data, content_type="application/octet-stream"):
         payload = bytes(data)
