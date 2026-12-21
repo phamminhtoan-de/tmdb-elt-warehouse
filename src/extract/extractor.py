@@ -3,9 +3,9 @@ from datetime import date, datetime, timedelta, timezone
 import re
 
 from src.logger import get_ingestion_logger
-from src.parquet_writer import make_record, records_to_parquet_bytes
-from src.storage import is_s3_uri, parse_s3_uri
-from src.validators import (
+from src.common.parquet import make_record, records_to_parquet_bytes
+from src.common.minio_client import is_s3_uri, parse_s3_uri
+from src.common.validators import (
     validate_changes_page,
     validate_detail_record,
     validate_genres_response,

@@ -1,7 +1,7 @@
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from src.storage import parse_s3_uri
+from src.common.minio_client import parse_s3_uri
 
 
 class ExtractValidationError(Exception):

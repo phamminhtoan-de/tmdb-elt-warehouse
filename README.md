@@ -54,7 +54,7 @@ Pipeline ELT thu thập dữ liệu từ TMDB API (`movie_genres`, `movies`, `tv
   # Hoặc nạp toàn bộ các bản extract cũ đã COMPLETED nhưng chưa load SUCCESS vào DB
   python main.py load --all-pending
   ```
-- **Các task entrypoint cho Airflow / orchestrator (`src/tasks.py`):**
+- **Các task entrypoint cho Airflow / orchestrator (`src/pipeline/tasks.py`):**
   - `init_db_task()`: khởi tạo schema/bảng `metadata.*`, `bronze.*` và bucket MinIO.
   - `run_extract_task(entity, run_id, ...)`: chạy extract (hoặc tái sử dụng dataset đã `COMPLETED`) cho 1 entity.
   - `run_load_task(entity, run_id, parquet_path, synced_date=...)`: nạp Parquet từ MinIO vào Postgres Bronze và cập nhật watermark khi không còn `remaining_ids`.

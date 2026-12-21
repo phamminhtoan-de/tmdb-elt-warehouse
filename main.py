@@ -14,8 +14,8 @@ from src.config.settings import (
     load_ingestion_config,
     validate_config,
 )
-from src.extract.api_client import TMDBApiClient
-from src.load.database import (
+from src.extract.tmdb_client import TMDBApiClient
+from src.load.connections import (
     RETRYABLE_DB_ERRORS,
     compute_backoff_delay,
     get_connection,
@@ -24,9 +24,9 @@ from src.load.database import (
     try_acquire_entity_lock,
 )
 from src.logger import get_ingestion_logger
-from src.storage import MinioStorage
-from src.store import StateStore
-from src.tasks import init_db_task, run_extract_task, run_load_task
+from src.common.minio_client import MinioStorage
+from src.load.state_store import StateStore
+from src.pipeline.tasks import init_db_task, run_extract_task, run_load_task
 
 
 def get_cli_exit_code(run_results):

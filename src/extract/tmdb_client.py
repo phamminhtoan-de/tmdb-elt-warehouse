@@ -5,7 +5,7 @@ import time
 import requests
 
 from src.logger import get_ingestion_logger
-from src.validators import (
+from src.common.validators import (
     ExtractValidationError,
     validate_json_object,
 )

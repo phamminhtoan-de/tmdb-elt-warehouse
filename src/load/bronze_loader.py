@@ -6,8 +6,8 @@ import json
 from psycopg2 import sql
 
 from src.logger import get_ingestion_logger
-from src.store import StateStore
-from src.validators import (
+from src.load.state_store import StateStore
+from src.common.validators import (
     ParquetValidationError,
     read_and_validate_manifest,
     read_and_validate_parquet_bytes,
