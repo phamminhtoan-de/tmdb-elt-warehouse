@@ -1,200 +1,226 @@
 # TMDB ELT Warehouse
 
-Dự án xây dựng kho dữ liệu phim, chương trình truyền hình, thể loại và diễn viên từ **The Movie Database (TMDB)**. Airflow điều phối việc lấy dữ liệu bằng Python, lưu bản gốc dưới dạng Parquet trên MinIO, nạp vào PostgreSQL và chạy dbt để tạo **7 bảng báo cáo**.
+> Kho dữ liệu phim, chương trình truyền hình, thể loại và diễn viên xây từ The Movie Database (TMDB), phục vụ phân tích xu hướng điểm đánh giá và doanh thu theo thời gian.
 
-Từ kho này, bạn có thể xem điểm đánh giá của một phim thay đổi qua từng ngày thu thập, so sánh doanh thu với ngân sách, hoặc tìm những diễn viên thường xuất hiện trong các phim được đánh giá cao.
+## 1. Tổng quan (Overview)
 
-[Kiến trúc](#kien-truc) · [Chạy thử](#chay-thu) · [Chế độ lấy dữ liệu](#che-do) · [Truy vấn báo cáo](#bao-cao) · [Vận hành](#van-hanh) · [Xử lý lỗi](TONG_HOP_LOI.md)
+- **Tên dự án:** TMDB ELT Warehouse
+- **Mục tiêu:** Xây dựng pipeline ELT tự động thu thập dữ liệu từ TMDB hằng ngày, lưu trữ thô dạng Parquet trên MinIO, nạp vào PostgreSQL và biến đổi bằng dbt qua các tầng Bronze → Silver → Gold.
+- **Vấn đề cần giải quyết:** API TMDB chỉ trả điểm đánh giá, lượt bình chọn và doanh thu tại thời điểm gọi, không cung cấp lịch sử thay đổi theo ngày. Hệ thống tự thu thập định kỳ, lưu từng phiên bản, khử trùng theo ngày và cho phép chạy lại an toàn mà không nạp trùng dữ liệu.
+- **Đối tượng sử dụng:** Data Engineer, Data Analyst / người dùng SQL và công cụ BI phân tích dữ liệu phim, TV và diễn viên.
+- **Trạng thái:** Đã hoàn thành
 
-<a id="kien-truc"></a>
+## 2. Tính năng (Features)
 
-## Dữ liệu đi qua những đâu?
+### Tính năng chính
+- [x] Thu thập tự động 4 nhóm dữ liệu (`movie_genres`, `movies`, `tv`, `people`) theo lịch hằng ngày trên Airflow.
+- [x] Hỗ trợ 2 chế độ trích xuất: `incremental` (mặc định, gọi Changes API theo cửa sổ ngày UTC) và `full` (đọc TMDB Daily ID Exports, sắp theo độ phổ biến giảm dần).
+- [x] Chốt đợt dữ liệu trên MinIO bằng file Parquet nén Snappy và manifest `_SUCCESS`.
+- [x] Dừng và tiếp tục an toàn ở chế độ `full` nhờ checkpoint trong PostgreSQL, giới hạn mỗi phiên (`max_batches_per_run`, `max_duration_minutes`), biến Airflow `tmdb_extract_stop` và bắt tín hiệu `SIGINT`/`SIGTERM`.
+- [x] Nạp dữ liệu idempotent bằng PostgreSQL `COPY`, đối soát số dòng với manifest và rollback nếu lỗi.
+- [x] Nạp lại các đợt đã chốt từ MinIO (`source=parquet`) theo `pending_only`, `specific_runs`, `date_range` hoặc `all` kèm chế độ `dry_run`.
+- [x] Xử lý bản ghi bị xóa trên TMDB (HTTP 404 → cờ `is_deleted=true`) để tầng Silver lọc bỏ.
+- [x] Khóa theo entity (PostgreSQL advisory lock) tránh hai tiến trình ghi chồng nhau.
+- [x] Biến đổi dữ liệu 27 model dbt qua Silver (staging, intermediate) và Gold (Star Schema + 7 bảng báo cáo OBT) kèm kiểm thử chất lượng dữ liệu.
+- [x] Giao diện CLI cục bộ hỗ trợ `extract`, `load` (tự quét batch pending hoặc chỉ định `--run-id`) và `all`.
+
+## 3. Công nghệ sử dụng (Tech Stack)
+
+| Thành phần | Công nghệ |
+|------------|-----------|
+| Orchestration | Apache Airflow 3.4.1 (LocalExecutor) |
+| Data Extraction & CLI | Python 3.12, `requests`, `pyarrow`, `PyYAML`, `python-dotenv` |
+| Object Storage (Raw) | MinIO (S3-compatible) |
+| Data Warehouse | PostgreSQL 16, `psycopg2-binary` |
+| Transformation | dbt-core 1.10.15, dbt-postgres 1.10.2 |
+| Deployment | Docker Compose |
+
+## 4. Kiến trúc hệ thống (Architecture)
+
+Hệ thống áp dụng kiến trúc **ELT**. Airflow điều phối Python lấy dữ liệu từ TMDB API, ghi Parquet kèm manifest `_SUCCESS` lên MinIO, sau đó nạp nguyên trạng vào schema `bronze` của PostgreSQL bằng `COPY`. Tầng biến đổi dbt chạy SQL trực tiếp trong PostgreSQL để làm sạch, khử trùng và tổng hợp dữ liệu thành Star Schema (`gold_core`) và các bảng báo cáo (`gold_analytics`). Khi chọn `source=parquet`, Airflow bỏ qua bước gọi TMDB và đọc thẳng các đợt đã chốt trên MinIO.
 
 ```mermaid
 flowchart TD
     A["Airflow · tmdb_elt_pipeline"]
-    A -->|source=api| B["Python lấy dữ liệu từ TMDB"]
-    A -->|source=parquet| R["Quét các đợt đã chốt trên MinIO"]
-    B --> C["MinIO · Parquet và _SUCCESS"]
-    C --> D["Python kiểm tra và nạp bằng COPY"]
+    A -->|source=api| B["Python Extract (TMDB API)"]
+    A -->|source=parquet| R["Quét đợt _SUCCESS trên MinIO"]
+    B --> C["MinIO · Parquet + _SUCCESS"]
+    C --> D["Python Load (PostgreSQL COPY)"]
     R --> D
     subgraph PG["PostgreSQL · kho dữ liệu"]
-        E["Bronze · JSONB"] -->|dbt| F["Silver · chuẩn hóa và khử trùng"]
-        F --> G["Gold Core · mô hình sao"]
-        G --> H["Gold Analytics · 7 bảng báo cáo"]
-        M["Metadata · tiến độ và lịch sử nạp"]
+        E["bronze (4 bảng JSONB)"] -->|dbt| F["silver_stg (4) → silver_int (7)"]
+        F --> G["gold_core (9 bảng Star Schema)"]
+        G --> H["gold_analytics (7 bảng OBT)"]
+        M["metadata (checkpoint, batch, watermark)"]
     end
     D --> E
     B -.-> M
     D -.-> M
-    H --> I["SQL và công cụ BI"]
+    H --> I["SQL / BI"]
 ```
 
-Dự án dùng quy trình **ELT**. Python lấy dữ liệu và nạp các bản ghi gốc vào kho. Sau đó dbt chạy SQL ngay trong PostgreSQL để chuẩn hóa dữ liệu và tính các chỉ số phân tích. Nếu cần nạp lại một đợt đã chốt, Airflow có thể đọc trực tiếp từ MinIO và bỏ qua bước gọi TMDB.
+| Tầng | Nơi lưu | Số bảng / model | Vai trò |
+|------|---------|-----------------|---------|
+| Raw | MinIO (`tmdb-raw`) | Parquet + `_SUCCESS` | Lưu bản gốc nén Snappy, mặc định 100 ID/part |
+| Bronze | `bronze` | 4 bảng | Lưu nguyên `payload` JSONB, ID nguồn, cờ xóa, `batch_id`, thời điểm lấy/nạp |
+| Silver Staging | `silver_stg` | 4 model | Tách cột từ JSONB, ép kiểu, chuẩn hóa ngày và giá trị thiếu |
+| Silver Intermediate | `silver_int` | 7 model | Chọn bản mới nhất, khử trùng theo ngày, tách mảng cast/genre, hợp nhất people |
+| Gold Core | `gold_core` | 9 model | 5 bảng chiều, 2 bảng fact snapshot theo ngày, 2 bảng bridge nhiều-nhiều |
+| Gold Analytics | `gold_analytics` | 7 model | 7 bảng OBT phẳng sẵn sàng cho truy vấn và BI |
 
-| Tầng | Nơi lưu | Công việc chính |
-|---|---|---|
-| Raw | Bucket `tmdb-raw` trên MinIO | Chia dữ liệu thành các file Parquet nén Snappy, đọc lại để kiểm tra và ghi manifest `_SUCCESS` khi chốt đợt. |
-| Bronze | `bronze` · 4 bảng | Nạp bằng `COPY`, giữ `payload` dạng JSONB, ID nguồn, cờ xóa, mã đợt và thời điểm lấy, nạp dữ liệu. |
-| Silver Staging | `silver_stg` · 4 model | Tách trường JSON thành cột, đổi kiểu dữ liệu, chuẩn hóa ngày và giá trị thiếu. |
-| Silver Intermediate | `silver_int` · 7 model | Chọn bản mới nhất, khử trùng theo ngày, tách mảng thể loại và diễn viên, bổ sung hồ sơ người từ danh sách diễn viên. |
-| Gold Core | `gold_core` · 9 model | Tạo 5 bảng chiều, 2 bảng lưu chỉ số theo ngày và 2 bảng nối quan hệ nhiều-nhiều. |
-| Gold Analytics | `gold_analytics` · 7 model | Kết hợp các bảng theo từng nhu cầu báo cáo để truy vấn trực tiếp. |
+## 5. Cấu trúc thư mục (Project Structure)
 
-**Ví dụ với một phim.** Giả sử phim số 42 được lấy ba lần, đạt 7,8 điểm ngày 20/12, rồi 8,2 và 8,4 điểm ngày 21/12. Bronze giữ cả ba phiên bản nếu chúng thuộc ba đợt khác nhau. `int_movies_daily_dedup` giữ 7,8 và 8,4 cho hai ngày. `mart_movie_analytics` hiển thị 8,4. Ngày ghi nhận lấy từ `extracted_at` theo UTC, vì vậy ngày không thu thập phim đó sẽ không tự có thêm một bản ghi.
-
-<a id="chay-thu"></a>
-
-## Chạy thử từ TMDB đến Gold
-
-Các lệnh dưới đây dùng PowerShell tại thư mục gốc dự án. Để chạy bằng Airflow, chuẩn bị Docker Compose, token đọc TMDB và một database PostgreSQL dành cho kho dữ liệu. Có thể dùng PostgreSQL 16 cho kho.
-
-**Chuẩn bị database trước khi chạy.** [Docker Compose](docker-compose.yml) khởi động MinIO, Airflow và `airflow-db`. Dịch vụ `airflow-db` chỉ lưu trạng thái điều phối của Airflow. Hãy tạo sẵn database đích, ví dụ `tmdb_warehouse`, và cấp cho tài khoản pipeline quyền kết nối, tạo schema, bảng và ghi dữ liệu. Bước `init_infra` sẽ tạo các bảng Bronze, metadata và bucket cần thiết.
-
-### 1. Cấu hình kết nối
-
-Tạo `.env` từ [file mẫu](.env.example) nếu chưa có.
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```text
+tmdb_elt_warehouse/
+├── dags/
+│   └── DAG_pipeline.py                # DAG chính tmdb_elt_pipeline
+├── dbt_transform/
+│   ├── dbt_project.yml                # Cấu hình schema và materialization
+│   ├── macros/
+│   │   └── generate_schema_name.sql   # Tùy chỉnh tên schema theo tầng
+│   └── models/
+│       ├── staging/                   # 4 model stg_* (silver_stg)
+│       ├── intermediate/              # 7 model int_* (silver_int)
+│       └── marts/
+│           ├── core/                  # 9 model dim_*, fct_*, bridge_* (gold_core)
+│           └── analytics/             # 7 model mart_*_analytics (gold_analytics)
+├── src/
+│   ├── cli.py                         # Giao diện dòng lệnh extract / load / all
+│   ├── logger.py                      # Logging UTC có xoay vòng file
+│   ├── common/                        # MinIO client, Parquet, retry, validator
+│   ├── config/
+│   │   ├── ingestion.yaml             # Cấu hình entity, mode, giới hạn phiên, retry
+│   │   └── settings.py                # Đọc .env và kiểm tra cấu hình
+│   ├── extract/                       # TMDB API client, extractor, MinIO writer
+│   ├── load/                          # Kết nối PostgreSQL, loader COPY, state_store
+│   ├── pipeline/                      # Runner, tasks, ops_plan, dag_common
+│   └── sql/                           # DDL khởi tạo schema và migration
+├── tests/                             # Kiểm thử Python (unittest) và cấu trúc DAG
+├── .env.example                       # Biến môi trường mẫu
+├── docker-compose.yml                 # MinIO, Airflow DB, Airflow
+├── Dockerfile.airflow                 # Image Airflow 3.4.1 + Python 3.12 + dbt
+├── requirements.txt                   # Thư viện Python của pipeline
+└── README.md
 ```
 
-| Nhóm | Biến cần điền |
-|---|---|
-| TMDB | `ACCESS_TOKEN` là API Read Access Token. Giữ `API_BASE_URL` theo file mẫu. |
-| Kho PostgreSQL | `DB_USER`, `DB_PASSWORD`, `DB_PORT=5432`. Khi dùng chung kho, đặt `DB_NAME` và `WAREHOUSE_DB_NAME` cùng tên, ví dụ `tmdb_warehouse`. |
-| Địa chỉ kho | Nếu PostgreSQL chạy trên máy cá nhân, dùng `DB_HOST=localhost` cho CLI và `AIRFLOW_WAREHOUSE_DB_HOST=host.docker.internal` cho Airflow trong Docker. |
-| MinIO | Đặt `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_ENDPOINT=localhost:9000`, `MINIO_SECURE=false`, `MINIO_BUCKET=tmdb-raw`. Airflow dùng `minio:9000` trong mạng Compose. Tên bucket trong YAML được ưu tiên. |
-| Airflow | Đặt `AIRFLOW_ADMIN_USER`, `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_DB_USER`, `AIRFLOW_DB_PASSWORD` và `AIRFLOW_DB_NAME`. Ví dụ dùng `airflow` cho tên database nội bộ. |
-| Khóa Airflow | Điền `AIRFLOW_FERNET_KEY` và `AIRFLOW_JWT_SECRET`. Giữ nguyên các khóa của môi trường đã có dữ liệu. |
+## 6. Luồng hoạt động (Workflow)
 
-Nếu tạo môi trường mới và máy có Python, có thể tạo hai giá trị cuối bằng lệnh sau. Lưu chúng trong `.env` và giữ file này ngoài Git.
+### 6.1. Đồng bộ incremental hằng ngày (`source=api`, `mode=incremental`)
+1. `execution_plan` sinh mã đợt (`run_id`) và lập kế hoạch chạy theo danh sách `entities`.
+2. `init_infra` đảm bảo bucket MinIO, schema `bronze` và các bảng `metadata` đã tồn tại.
+3. Với `movie_genres`, pipeline gọi thẳng `/genre/movie/list`. Với `movies`, `tv`, `people`, pipeline đọc mốc `pipeline_watermarks`, chia cửa sổ tối đa 14 ngày để gọi `/changes`, gộp ID trùng và gọi API chi tiết theo batch 100 ID.
+4. Mỗi batch được ghi thành `part-*.parquet`, đọc lại để kiểm tra schema/số dòng và cập nhật `metadata.extract_batches`.
+5. Khi xong toàn bộ batch, pipeline ghi manifest `_SUCCESS` và đánh dấu checkpoint `COMPLETED`.
+6. `load_bronze` đọc các part trong `_SUCCESS`, nạp bằng `COPY` vào `bronze`, đối soát số dòng, cập nhật `metadata.ingestion_batches` và `pipeline_watermarks`.
+7. Nếu có ít nhất một batch thực sự được nạp và `stop_after` cho phép, Airflow chạy tiếp từng model `silver_layer` rồi `gold_layer` bằng `dbt build`.
 
-```powershell
-python -c "import base64, secrets; print('AIRFLOW_FERNET_KEY=' + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()); print('AIRFLOW_JWT_SECRET=' + secrets.token_hex(32))"
+### 6.2. Thu thập toàn bộ (`source=api`, `mode=full`)
+1. Pipeline tải file TMDB Daily ID Exports (`.json.gz`), loại bỏ bản ghi `adult=true`, sắp theo `popularity` giảm dần và đóng băng thành `full_ids.json` + các trang `ids-*.json`.
+2. Fetch chi tiết theo từng batch và ghi `part-*.parquet` lên MinIO.
+3. Phiên tự dừng êm khi đạt `extract.full.max_batches_per_run` (mặc định 100 batch ≈ 10.000 ID), `max_duration_minutes`, nhận `SIGINT`/`SIGTERM`, hoặc khi Airflow Variable `tmdb_extract_stop=true`.
+4. Pipeline hoàn tất batch hiện tại, ghi `_SUCCESS` cho phần đã tải, cập nhật checkpoint và chuyển sang nạp `bronze` → `silver` → `gold`.
+5. Lần trigger sau với `force=false` tự đọc lại `full_ids.json` và tiếp tục từ `chunk_index` đã lưu; `force=true` tải danh sách ID mới.
+
+### 6.3. Nạp lại từ MinIO (`source=parquet`)
+1. `scan_minio` liệt kê các thư mục có `_SUCCESS` theo phạm vi `scope` (`pending_only`, `specific_runs`, `date_range`, `all`).
+2. Đối chiếu `metadata.ingestion_batches` để lọc các đợt chưa nạp (hoặc chọn nạp thay thế với `replace=true`).
+3. Nếu `dry_run=true`, DAG chỉ liệt kê danh sách mà không ghi dữ liệu; ngược lại tiếp tục `load_bronze` → `silver` → `gold`.
+
+### 6.4. Chạy CLI cục bộ
+1. `python -m src.cli extract` chỉ thực hiện bước API → MinIO (dùng `default_mode` trong `ingestion.yaml`).
+2. `python -m src.cli load` tự quét MinIO và nạp các batch chưa `SUCCESS` vào `bronze`, hoặc nạp đúng `--run-id` cho 1 `--entity`.
+3. `python -m src.cli all` chạy nối tiếp extract và load vào PostgreSQL.
+
+## 7. Cơ sở dữ liệu (Database)
+
+### 7.1. Schema `metadata` (theo dõi trạng thái)
+
+**`metadata.pipeline_watermarks`**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `entity` | `TEXT` | Khóa chính (`movie_genres`, `movies`, `tv`, `people`) |
+| `sync_date` | `DATE` | Ngày UTC đã đồng bộ gần nhất |
+| `sync_at` | `TIMESTAMPTZ` | Thời điểm cập nhật watermark |
+| `run_id` | `TEXT` | Mã đợt đã đẩy watermark |
+
+**`metadata.pipeline_checkpoints`**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `run_id` | `TEXT` | Khóa chính (cùng `entity`, `phase`) |
+| `entity` | `TEXT` | Tên entity |
+| `phase` | `TEXT` | Giai đoạn: `full_ids`, `change_list`, `detail_fetch` |
+| `chunk_index` | `INT` | Vị trí batch/offset đã xử lý |
+| `last_successful_page` | `INT` | Trang cuối gọi thành công (pha `change_list`) |
+| `last_processed_id` | `BIGINT` | ID cuối cùng đã xử lý |
+| `parquet_path` | `TEXT` | URI MinIO (`s3://...`) của index hoặc thư mục đợt |
+| `start_date`, `end_date` | `DATE` | Cửa sổ ngày UTC của đợt |
+| `status` | `TEXT` | `IN_PROGRESS`, `COMPLETED`, `FAILED` |
+| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật gần nhất |
+
+**`metadata.extract_batches`**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `run_id`, `entity`, `batch_index` | `TEXT`, `TEXT`, `INT` | Khóa chính phức hợp |
+| `object_key` | `TEXT` | Đường dẫn file `part-*.parquet` trên MinIO |
+| `record_count` | `INT` | Số bản ghi trong part |
+| `soft_deleted_count` | `INT` | Số bản ghi 404 (đánh dấu xóa) |
+| `status` | `TEXT` | `PENDING`, `SUCCESS`, `FAILED` |
+| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật |
+
+**`metadata.ingestion_batches`**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `batch_id`, `entity` | `TEXT`, `TEXT` | Khóa chính phức hợp |
+| `status` | `TEXT` | `PENDING`, `RUNNING`, `SUCCESS`, `FAILED` |
+| `records_loaded` | `INT` | Số dòng đã nạp vào `bronze` |
+| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật |
+
+### 7.2. Schema `bronze` (4 bảng: `movie_genres`, `movies`, `tv`, `people`)
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | `BIGINT` | ID gốc từ TMDB |
+| `payload` | `JSONB` | Dữ liệu JSON gốc trả về từ API |
+| `is_deleted` | `BOOLEAN` | `TRUE` nếu API chi tiết trả HTTP 404 |
+| `batch_id` | `TEXT` | Mã đợt (`run_id`) |
+| `extracted_at` | `TIMESTAMPTZ` | Thời điểm trích xuất (UTC) |
+| `loaded_at` | `TIMESTAMPTZ` | Thời điểm nạp vào PostgreSQL |
+
+### 7.3. Quan hệ Star Schema (`gold_core`)
+
+```mermaid
+erDiagram
+    dim_movie ||--o{ fct_movie_daily_snapshot : "movie_key"
+    dim_date ||--o{ fct_movie_daily_snapshot : "snapshot_date_key / release_date_key"
+    dim_tv ||--o{ fct_tv_daily_snapshot : "tv_key"
+    dim_date ||--o{ fct_tv_daily_snapshot : "snapshot_date_key / first_air_date_key"
+    dim_movie ||--o{ bridge_movie_genre : "movie_key"
+    dim_genre ||--o{ bridge_movie_genre : "genre_key"
+    dim_movie ||--o{ bridge_movie_cast : "movie_key"
+    dim_person ||--o{ bridge_movie_cast : "person_key"
 ```
 
-### 2. Chọn phạm vi rồi khởi động
+- `dim_movie`, `dim_tv`, `dim_genre`, `dim_person` theo SCD Type 1 (chỉ giữ bản ghi còn active sau khi lọc 404; `dim_person` có thêm `is_inferred_member` bổ sung từ cast của phim).
+- `dim_date` sinh lịch liên tục từ `1870-01-01` đến hiện tại + 10 năm.
+- `fct_movie_daily_snapshot` và `fct_tv_daily_snapshot` là incremental merge/upsert theo `(movie_key/tv_key, snapshot_date_key)`.
 
-> **Lưu ý cho lần chạy đầu** — [ingestion.yaml](src/config/ingestion.yaml) mặc định đặt `extract.default_mode: incremental` cho các lượt chạy lịch hằng ngày và CLI. Khi cần quét toàn bộ dữ liệu gốc, chọn `mode=full` trong Trigger DAG (mỗi phiên full tự chốt `_SUCCESS` theo giới hạn `extract.full.max_batches_per_run` / `max_duration_minutes`). Giữ nguyên `strategy` của từng nhóm.
+### 7.4. Bảng báo cáo (`gold_analytics`)
 
-```powershell
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-```
+| Bảng | Mức chi tiết (grain) | Mục đích phân tích |
+|------|----------------------|--------------------|
+| `mart_movie_analytics` | 1 phim | So sánh độ phổ biến, điểm và lượt đánh giá gần nhất |
+| `mart_genre_analytics` | 1 phim × 1 thể loại | Đếm số lượng phim theo thể loại, năm phát hành |
+| `mart_rating_analytics` | 1 phim × 1 thể loại | So sánh điểm trung bình theo từng thể loại |
+| `mart_revenue_analytics` | 1 phim | Ngân sách, doanh thu, lợi nhuận, ROI và cờ đủ dữ liệu |
+| `mart_tv_analytics` | 1 chương trình TV | Số mùa, số tập và trung bình tập mỗi mùa |
+| `mart_people_analytics` | 1 người × 1 phim | Tra cứu phim tham gia, vai diễn và hồ sơ diễn viên |
+| `mart_cast_analytics` | 1 người × 1 phim | Tìm diễn viên thường xuất hiện trong phim điểm cao |
 
-Mở [Airflow](http://localhost:8080) và đăng nhập bằng tài khoản `AIRFLOW_ADMIN_*`. [MinIO Console](http://localhost:9001) dùng `MINIO_ACCESS_KEY` và `MINIO_SECRET_KEY`. Image [Dockerfile.airflow](Dockerfile.airflow) đã cài Python 3.12, Airflow 3.4.1, dbt và thư viện của pipeline.
-
-### 3. Chạy DAG đầu tiên
-
-DAG [`tmdb_elt_pipeline`](dags/DAG_pipeline.py) khởi tạo ở trạng thái tạm dừng. Khi bật, DAG có lịch **00:00 UTC, tức 07:00 Việt Nam** và `catchup=False`. Nếu đã có lượt theo lịch đang chạy, hãy đợi lượt đó kết thúc trước khi trigger thủ công.
-
-Trong **Trigger DAG**, chọn các giá trị sau để lấy danh mục thể loại và các phim thay đổi gần đây, rồi chạy đến Gold.
-
-```json
-{
-  "source": "api",
-  "mode": "incremental",
-  "entities": ["movie_genres", "movies"],
-  "stop_after": "gold"
-}
-```
-
-Khi chưa có mốc đồng bộ, cấu hình hiện tại lấy thay đổi của một ngày. Nếu có batch được nạp, DAG chạy đủ 11 model Silver và 16 model Gold vì các bảng dùng chung dữ liệu. Các nhánh Raw không được chọn sẽ hiện `skipped`. Các bảng báo cáo TV có thể trống nếu chưa lấy dữ liệu TV.
-
-### 4. Kiểm tra kết quả
-
-Trong MinIO, mở `tmdb-raw/movies/run_id=<run_id>/` và tìm `_SUCCESS`. Trong PostgreSQL, kết nối tới database đích rồi kiểm tra các đợt đã nạp và những phim có nhiều lượt đánh giá nhất.
-
-```sql
-SELECT entity, batch_id, status, records_loaded, updated_at
-FROM metadata.ingestion_batches
-ORDER BY updated_at DESC
-LIMIT 10;
-
-SELECT movie_id, title, vote_average, vote_count, snapshot_date_key
-FROM gold_analytics.mart_movie_analytics
-ORDER BY vote_count DESC NULLS LAST, movie_id
-LIMIT 10;
-```
-
-`_SUCCESS` xác nhận đợt trên MinIO đã được chốt. Trạng thái `SUCCESS` ở `metadata.ingestion_batches` xác nhận đợt đã được nạp vào Bronze. Kiểm tra thêm các task dbt để biết báo cáo đã được cập nhật hay chưa.
-
-<a id="che-do"></a>
-
-## Chọn cách lấy và nạp dữ liệu
-
-| Nhu cầu | Cấu hình trong Airflow | Cách xử lý |
-|---|---|---|
-| Đồng bộ thay đổi hằng ngày | `source=api`, `mode=incremental` | Lấy ID thay đổi từ Changes API, chia khoảng tối đa 14 ngày, gộp ID trùng và gọi API chi tiết. |
-| Quét danh sách ID | `source=api`, `mode=full` | Đọc [TMDB Daily ID Exports](https://developer.themoviedb.org/docs/daily-id-exports), loại bỏ ID có `adult=true`, sắp theo độ phổ biến giảm dần rồi lấy chi tiết từng ID. |
-| Nạp lại dữ liệu đã trích xuất | `source=parquet` | Quét manifest trên MinIO, đối chiếu các batch trong PostgreSQL và nạp theo phạm vi đã chọn. |
-
-`movie_genres` luôn gọi `/genre/movie/list`. Ba nhóm `movies`, `tv` và `people` dùng `strategy: incremental` ở cả hai chế độ để chọn đúng API chi tiết. Thay đổi `mode` để chọn phạm vi thu thập.
-
-### Lấy dữ liệu theo khoảng ngày
-
-Ví dụ lấy thay đổi của phim và TV trong một tuần UTC, chỉ ghi file và metadata. Khoảng ngày dùng để tìm ID đã thay đổi. API chi tiết trả về dữ liệu tại thời điểm gọi nên việc lấy lại một khoảng ngày cũ không tái tạo được điểm số lịch sử của từng ngày.
-
-```json
-{"source":"api","mode":"incremental","entities":["movies","tv"],"start_date":"2026-12-01","end_date":"2026-12-07","stop_after":"extract"}
-```
-
-### Chạy full, dừng và tiếp tục
-
-```json
-{"source":"api","mode":"full","entities":["movies"],"force":false,"stop_after":"gold"}
-```
-
-1. Để trống `run_id`, `start_date` và `end_date`. Với giới hạn 5 request/giây cho mỗi client, riêng một triệu request chi tiết đã cần ít nhất khoảng 56 giờ. Mỗi phiên `full` tự chốt `_SUCCESS` khi chạm `extract.full.max_batches_per_run` (mặc định `100` batch = 10.000 ID) hoặc `extract.full.max_duration_minutes` (nếu cấu hình).
-2. Để dừng sớm sau batch đang xử lý, vào **Admin → Variables** và đặt `tmdb_extract_stop=true`, hoặc gửi `SIGINT`/`SIGTERM` (ví dụ `Ctrl+C` trên CLI hay `docker compose stop airflow`). Task sẽ hoàn tất batch hiện tại, ghi `_SUCCESS`, cập nhật checkpoint `COMPLETED` và trả ID batch qua XCom. Nếu chưa ghi được part nào, đợt đó sẽ không có manifest.
-3. Để `clear_stop` tự đặt lại cờ. Tránh dùng **Mark Success** để dừng extract vì thao tác đó không tạo XCom hay manifest. Khi `stop_after` cho phép, DAG nạp phần đã chốt.
-4. Trigger lại với `force=false` để tiếp tục. Giữ các file `full_ids.json` và `ids-*.json` ở thư mục của đợt đầu. Muốn quét lại từ danh sách ID mới, dùng `force=true` và để hệ thống sinh mã đợt mới.
-
-### Nạp từ MinIO
-
-Xem trước các đợt chờ nạp trên kho đã khởi tạo. `dry_run` chỉ áp dụng cho nguồn Parquet.
-
-```json
-{"source":"parquet","scope":"pending_only","dry_run":true}
-```
-
-Nạp một đợt cụ thể đến Bronze. Thay `demo_01` bằng ID có thật trong đường dẫn MinIO.
-
-```json
-{"source":"parquet","entities":["movies"],"scope":"specific_runs","run_ids":["demo_01"],"stop_after":"bronze"}
-```
-
-| Tham số | Ý nghĩa |
-|---|---|
-| `stop_after` | Dừng ở `extract` (chỉ API), `bronze`, `silver` hoặc `gold` (mặc định). |
-| `scope` | `pending_only` chọn batch chờ nạp. `specific_runs` dùng `run_ids`. `date_range` lọc theo ngày UTC ghi `_SUCCESS` với `from_date` hoặc `to_date`. `all` quét mọi đợt có manifest. |
-| `replace` | Với Parquet, thay đúng batch trong một giao dịch. Không kết hợp với `pending_only`. Nếu chỉ muốn retry, giữ `false`. |
-| `force` | Với API incremental, xóa checkpoint và marker của đợt đã chọn rồi nạp thay thế. Với full, yêu cầu danh sách ID mới. |
-| `update_watermark` | `auto` chỉ cập nhật cho API incremental không chỉ định ngày. Parquet có thể chọn `yes` nếu có ngày kết thúc trong checkpoint hoặc truyền `synced_date`. Đợt full không đẩy mốc incremental. |
-
-Nếu không có batch nào thực sự được nạp, DAG bỏ qua dbt. Khi thay thế Bronze bằng cùng `batch_id`, lưu ý các model staging incremental lọc những batch đã xử lý. Hãy kiểm tra lại Silver và các bảng phụ thuộc trước khi dùng số liệu đã sửa.
-
-<a id="bao-cao"></a>
-
-## Dùng bảng nào để phân tích?
-
-Trong [Gold Core](dbt_transform/models/marts/core), `dim_movie`, `dim_tv`, `dim_genre`, `dim_person` và `dim_date` mô tả đối tượng. Hai bảng `fct_movie_daily_snapshot` và `fct_tv_daily_snapshot` lưu chỉ số theo ngày. `bridge_movie_genre` và `bridge_movie_cast` nối phim với nhiều thể loại hoặc diễn viên.
-
-Các bảng [Gold Analytics](dbt_transform/models/marts/analytics) đã kết hợp dữ liệu để dùng trực tiếp trong SQL hay công cụ BI.
-
-| Bảng trong `gold_analytics` | Mỗi dòng đại diện cho | Ví dụ phân tích |
-|---|---|---|
-| `mart_movie_analytics` | Một phim | So sánh điểm và số lượt đánh giá gần nhất giữa các phim. |
-| `mart_genre_analytics` | Một phim và một thể loại | Đếm phim theo thể loại, năm phát hành. |
-| `mart_rating_analytics` | Một phim và một thể loại kèm điểm | So sánh điểm trung bình giữa các thể loại. |
-| `mart_revenue_analytics` | Một phim | So sánh ngân sách, doanh thu, chênh lệch và ROI. |
-| `mart_tv_analytics` | Một chương trình TV | Tính số tập trung bình mỗi mùa. |
-| `mart_people_analytics` | Một người và một phim | Tra cứu phim đã tham gia, vai diễn và hồ sơ diễn viên. |
-| `mart_cast_analytics` | Một người và một phim kèm chỉ số phim | Tìm phim có điểm cao nhất của từng diễn viên. |
-
-Ví dụ tìm 10 phim có tỷ lệ doanh thu vượt ngân sách cao nhất trong số các phim có đủ dữ liệu. Model tính `roi = (revenue - budget) / budget`. Chỉ số này chỉ dùng hai trường do TMDB cung cấp.
+Ví dụ truy vấn 10 phim có ROI cao nhất:
 
 ```sql
 SELECT title, release_year, budget, revenue, profit, round(roi * 100, 2) AS roi_pct
@@ -204,76 +230,150 @@ ORDER BY roi DESC, movie_id
 LIMIT 10;
 ```
 
-Khi tính tổng doanh thu, dùng bảng ở mức một dòng mỗi phim. Nếu nối với thể loại trước khi cộng, một phim thuộc hai thể loại có thể bị tính hai lần.
+## 8. Nguồn dữ liệu TMDB (External APIs)
 
-<a id="van-hanh"></a>
+Dự án không cung cấp REST API server riêng mà gọi các endpoint công khai của TMDB sau:
 
-## Vận hành và kiểm thử
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/genre/movie/list` | Lấy toàn bộ danh mục thể loại phim (`movie_genres`) |
+| `GET` | `/movie/changes` | Lấy danh sách ID phim thay đổi theo cửa sổ ngày |
+| `GET` | `/movie/{id}` | Chi tiết phim kèm `append_to_response=credits,translations,reviews,watch/providers` |
+| `GET` | `/tv/changes` | Lấy danh sách ID chương trình TV thay đổi |
+| `GET` | `/tv/{id}` | Chi tiết TV kèm `append_to_response=credits` |
+| `GET` | `/person/changes` | Lấy danh sách ID nhân sự/diễn viên thay đổi |
+| `GET` | `/person/{id}` | Chi tiết người kèm `append_to_response=combined_credits,images` |
+| `GET` | `https://files.tmdb.org/p/exports/{name}_ids_{MM_DD_YYYY}.json.gz` | Daily ID Exports dùng cho chế độ `full` (`movie`, `tv_series`, `person`) |
 
-### Chạy Python cục bộ
+## 9. Cài đặt và chạy dự án (Getting Started)
 
-CLI dùng cùng cấu hình và chạy đến Bronze. Chuẩn bị `.env`, PostgreSQL và MinIO như phần trên.
+### Yêu cầu môi trường
+
+- Docker và Docker Compose
+- PostgreSQL >= 16 (dịch vụ `airflow-db` trong Compose chỉ lưu metadata Airflow; cần tạo sẵn database đích cho kho dữ liệu, ví dụ `tmdb_warehouse`, với tài khoản có quyền tạo schema và bảng)
+- TMDB API Read Access Token
+- Python 3.12 (nếu chạy CLI hoặc kiểm thử cục bộ)
+
+### Cài đặt
+
+```powershell
+git clone <repository-url>
+cd tmdb_elt_warehouse
+Copy-Item .env.example .env
+```
+
+Nếu chạy CLI cục bộ:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python -m src.cli --help
 ```
 
-CLI hỗ trợ đúng 8 lệnh:
+### Cấu hình biến môi trường
 
-| # | Lệnh CLI | Chức năng |
-|---|---|---|
-| 1 | `python -m src.cli extract` | Extract API → MinIO cho tất cả entity |
-| 2 | `python -m src.cli extract --entity <entity>` | Extract API → MinIO cho 1 entity |
-| 3 | `python -m src.cli load` | Tự quét MinIO và nạp các batch chưa `SUCCESS` vào PostgreSQL cho tất cả entity |
-| 4 | `python -m src.cli load --entity <entity>` | Tự quét MinIO và nạp các batch chưa `SUCCESS` vào PostgreSQL cho 1 entity |
-| 5 | `python -m src.cli load --entity <entity> --run-id <id1,id2>` | Nạp đúng `run_id` từ MinIO → PostgreSQL cho 1 entity |
-| 6 | `python -m src.cli all` | Extract xong Load cho tất cả entity |
-| 7 | `python -m src.cli all --entity <entity>` | Extract xong Load cho 1 entity |
-| 8 | `python -m src.cli all --entity <entity> --run-id <id>` | Extract xong Load theo 1 `run_id` cho 1 entity |
+Điền các giá trị trong `.env` (tham khảo `.env.example`):
 
-Quy tắc cờ:
-- Khi dùng `--run-id` với `load` hoặc `all`, bắt buộc truyền đúng **1** `--entity`.
-- Lệnh `extract` không nhận `--run-id`.
-- Chạy `load` tự quét MinIO sẽ giữ nguyên rule watermark chặt: batch `incremental` thiếu checkpoint `end_date` trong PostgreSQL sẽ báo lỗi và dừng batch đó.
-- Chế độ lấy dữ liệu của CLI đọc từ YAML. Dùng Airflow cho các tùy chọn theo ngày, `dry_run`, `force` và `replace`.
+```env
+API_BASE_URL=https://api.themoviedb.org/3
+ACCESS_TOKEN=<tmdb_read_access_token>
 
-### Theo dõi tiến độ và khôi phục
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=tmdb_warehouse
+DB_USER=<db_user>
+DB_PASSWORD=<db_password>
 
-- **Tiến độ extract** — `metadata.pipeline_checkpoints` lưu giai đoạn, vị trí tiếp tục và đường dẫn MinIO. `metadata.extract_batches` ghi trạng thái từng part. Cấu hình mặc định lấy 100 ID mỗi part.
-- **Nạp an toàn** — `metadata.ingestion_batches` theo dõi cặp `(entity, batch_id)`. Loader bỏ qua batch đã thành công, đối soát số dòng sau `COPY` và rollback nếu lỗi. Khi entity đang bận, bước load qua Airflow chờ khóa tối đa 300 giây mỗi lần xin khóa.
-- **Đồng bộ hằng ngày** — `metadata.pipeline_watermarks` lưu ngày đồng bộ từng entity. Nếu API chi tiết trả HTTP 404, cấu hình hiện tại ghi `is_deleted=true` để Silver xử lý phiên bản đã xóa.
-- **Theo dõi trên Graph** — Ví dụ đường đi của phim là `raw_layer.movies.extract_api` → `bronze_layer.load_tables.movies` → `silver_layer.silver_staging.stg_movies` → `gold_layer.gold_core.dim_movie`. Mỗi model dbt có một task `dbt build` riêng.
-- **Log** — Airflow ghi `logs/ingestion.log`, CLI ghi `logs/cli/ingestion.log`. Log dùng UTC. Tìm theo `entity` và `run_id` để đối chiếu đúng đợt.
+MINIO_ENDPOINT=localhost:9000
+MINIO_ACCESS_KEY=<minio_user>
+MINIO_SECRET_KEY=<minio_password>
+MINIO_BUCKET=tmdb-raw
+MINIO_SECURE=false
+
+WAREHOUSE_DB_NAME=tmdb_warehouse
+AIRFLOW_WAREHOUSE_DB_HOST=host.docker.internal
+AIRFLOW_DB_NAME=airflow
+AIRFLOW_DB_USER=<airflow_db_user>
+AIRFLOW_DB_PASSWORD=<airflow_db_password>
+AIRFLOW_ADMIN_USER=admin
+AIRFLOW_ADMIN_PASSWORD=<admin_password>
+AIRFLOW_FERNET_KEY=<fernet_key>
+AIRFLOW_JWT_SECRET=<jwt_secret>
+```
+
+Có thể sinh nhanh `AIRFLOW_FERNET_KEY` và `AIRFLOW_JWT_SECRET`:
 
 ```powershell
-Get-Content .\logs\ingestion.log -Encoding utf8 -Tail 100 -Wait | Select-String 'entity=movies'
+python -c "import base64, secrets; print('AIRFLOW_FERNET_KEY=' + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()); print('AIRFLOW_JWT_SECRET=' + secrets.token_hex(32))"
 ```
 
-DAG thử lại tối đa 5 lần, cách nhau 2 phút. Xem [tổng hợp lỗi và cách khôi phục](TONG_HOP_LOI.md) để kiểm tra XCom, manifest, khóa PostgreSQL và đối soát batch.
+### Chạy dự án
 
-### Kiểm thử và cập nhật
+**Bằng Airflow + Docker Compose:**
 
-Chạy các test về CLI, lập kế hoạch và quét MinIO giả lập sau khi cài dependencies.
+```powershell
+docker compose config --quiet
+docker compose up -d --build
+```
+
+1. Mở Airflow tại <http://localhost:8080>, bật DAG `tmdb_elt_pipeline` (lịch chạy mặc định `0 0 * * *` UTC).
+2. Trigger DAG với JSON mẫu:
+
+```json
+{"source": "api", "mode": "incremental", "entities": ["movie_genres", "movies"], "stop_after": "gold"}
+```
+
+3. Kiểm tra file `_SUCCESS` trên MinIO Console (<http://localhost:9001>) và trạng thái nạp trong `metadata.ingestion_batches`.
+
+**Bằng CLI cục bộ (chỉ chạy đến tầng Bronze):**
+
+| Lệnh | Chức năng |
+|------|-----------|
+| `python -m src.cli extract [--entity <e>]` | Extract từ TMDB ra MinIO |
+| `python -m src.cli load [--entity <e>]` | Tự quét MinIO, nạp các batch chưa `SUCCESS` |
+| `python -m src.cli load --entity <e> --run-id <id1,id2>` | Nạp đúng các `run_id` chỉ định |
+| `python -m src.cli all [--entity <e>] [--run-id <id>]` | Chạy nối tiếp extract và load |
+
+## 10. Quy tắc nghiệp vụ (Business Rules)
+
+- **Chốt đợt bằng `_SUCCESS`:** `load` và `scan_minio` chỉ nhận các thư mục trên MinIO đã có manifest `_SUCCESS`; dữ liệu đang ghi dở không được nạp.
+- **Chống nạp trùng:** Mỗi cặp `(entity, batch_id)` đã có `status = 'SUCCESS'` trong `metadata.ingestion_batches` sẽ được bỏ qua, trừ khi bật `replace=true` (với nguồn Parquet) hoặc `force=true` (với API incremental).
+- **Watermark chặt:** Chỉ cập nhật `pipeline_watermarks` cho API incremental không chỉ định `start_date`/`end_date` (hoặc Parquet khi bật `update_watermark=yes` và có `end_date`/`synced_date`). Chế độ `full` không đẩy watermark incremental.
+- **Xử lý bản ghi xóa & nội dung người lớn:** HTTP 404 khi gọi API chi tiết ghi `is_deleted=true` (theo `load.append.soft_delete_on_404: true`) để Silver loại khỏi bảng active. Chế độ `full` bỏ qua mọi ID có `adult=true`.
+- **Khử trùng theo ngày:** Ngày snapshot lấy từ `extracted_at` theo UTC; mỗi phim/TV có tối đa một bản ghi mỗi ngày trong `fct_*_daily_snapshot` (bản mới nhất trong ngày đó).
+- **Giới hạn phiên `full` & dừng êm:** Mặc định `extract.full.max_batches_per_run: 100`. Compose đặt `stop_grace_period: 60s` để kịp hoàn tất batch và ghi `_SUCCESS` khi dừng container hoặc nhấn `Ctrl+C`.
+- **Quy tắc tính doanh thu/ROI:** `roi = (revenue - budget) / budget`. Khi cộng tổng doanh thu, phải dùng bảng mức 1 dòng/phim (`mart_revenue_analytics` hoặc `mart_movie_analytics`), tránh nối với thể loại gây tính trùng.
+- **Ràng buộc cờ CLI:** Truyền `--run-id` cho `load` hoặc `all` bắt buộc kèm đúng 1 `--entity`; lệnh `extract` không chấp nhận `--run-id`.
+- **Thứ tự điều phối:** Khi chạy `load` mà không có batch mới nào được nạp, DAG bỏ qua Silver và Gold.
+
+## 11. Quy ước lập trình (Coding Conventions)
+
+- **Đặt tên model dbt theo tầng:** `stg_*` (staging), `int_*` (intermediate), `dim_*` / `fct_*` / `bridge_*` (gold core), `mart_*_analytics` (gold analytics).
+- **Tổ chức mã nguồn:** Tách rõ trách nhiệm theo package trong `src/`: `config/`, `common/`, `extract/`, `load/`, `pipeline/`, `sql/`.
+- **Logging và retry:** Ghi log có cấu trúc `key=value` theo UTC vào `logs/ingestion.log` (Airflow) và `logs/cli/ingestion.log` (CLI). Retry có backoff cho cả HTTP request (429/5xx) và lỗi kết nối PostgreSQL tạm thời.
+- **Git commit:** Theo định dạng Conventional Commits nhỏ gọn theo từng tác vụ (`feat(scope):`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
+- **Kiểm thử:** Viết test bằng thư viện chuẩn `unittest` trong `tests/` và khai báo `data_tests` (`not_null`, `unique`, `relationships`, `unique_combination_of_columns`) trong các file `*.yml` của dbt.
+
+## 12. Kiểm thử (Testing)
+
+Chạy nhanh các test không cần PostgreSQL:
 
 ```powershell
 python -m unittest tests.test_cli_flags tests.test_ops_plan_and_discovery -v
 ```
 
-Bộ test tích hợp tạo và xóa schema tạm. Hãy cấu hình một database kiểm thử riêng trước khi chạy `python -m unittest discover -s tests -v`. Một số kiểm thử DAG cần môi trường Airflow. Khi pipeline chạy, dbt kiểm tra các ràng buộc như giá trị bắt buộc, tính duy nhất và quan hệ giữa bảng.
+Chạy toàn bộ bộ kiểm thử (các test tích hợp tạo và xóa schema tạm trong PostgreSQL, nên trỏ `.env` tới database kiểm thử riêng; 2 test cấu trúc DAG cần môi trường image Airflow):
 
-Compose gắn trực tiếp `dags/` và `src/config/ingestion.yaml`. Khi chỉnh hai vị trí này, chờ Airflow đọc lại DAG. Khi thay đổi mã Python khác trong `src/`, thư viện hoặc model dbt, chạy `docker compose up -d --build airflow` sau khi các task đang chạy đã kết thúc.
+```powershell
+python -m unittest discover -s tests -v
+```
 
-## Bản đồ mã nguồn
+Ngoài ra, khi pipeline chạy trên Airflow, mỗi task dbt thực thi `dbt build` để kiểm tra ràng buộc dữ liệu ở cả Silver và Gold.
 
-| Đường dẫn | Nội dung |
-|---|---|
-| [dags/DAG_pipeline.py](dags/DAG_pipeline.py) | Lịch chạy, tham số, phân nhánh và thứ tự các task. |
-| [src/config/](src/config/) | Cấu hình nguồn, đích, giới hạn request và kiểm tra biến môi trường. |
-| [src/cli.py](src/cli.py) và [src/pipeline/](src/pipeline/) | Giao diện dòng lệnh, lập kế hoạch, khởi tạo hạ tầng và điều phối extract/load. |
-| [src/extract/](src/extract/) và [src/common/](src/common/) | TMDB client, lấy ID và chi tiết, Parquet, MinIO, kiểm tra dữ liệu và retry. |
-| [src/load/](src/load/) và [src/sql/](src/sql/) | Kết nối PostgreSQL, giao dịch nạp, trạng thái đồng bộ, tạo và nâng cấp schema. |
-| [dbt_transform/](dbt_transform/) | 27 model SQL, macro, cấu hình kết nối và kiểm thử dữ liệu. |
-| [tests/](tests/) | Kiểm thử Python, DAG, xử lý lỗi, chạy tiếp và chống nạp trùng. |
+## 13. Tài liệu tham khảo (References)
+
+- [TMDB API Documentation](https://developer.themoviedb.org/docs/getting-started)
+- [TMDB Daily ID Exports](https://developer.themoviedb.org/docs/daily-id-exports)
+- [Apache Airflow Documentation](https://airflow.apache.org/docs/)
+- [dbt Core Documentation](https://docs.getdbt.com/docs/introduction)
+- [MinIO Documentation](https://min.io/docs/minio/container/index.html)
