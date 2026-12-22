@@ -19,8 +19,29 @@ class TestConfigAndDDL(unittest.TestCase):
         self.assertNotIn("base_dir", cfg["extract"]["storage"])
         inc = cfg["extract"]["incremental"]
         self.assertEqual(inc["lookback_days"], 0)
+        self.assertEqual(cfg["extract"]["full"]["max_batches_per_run"], 100)
+        self.assertIsNone(cfg["extract"]["full"]["max_duration_minutes"])
         self.assertIsNone(cfg["extract"]["storage"]["retention_days"])
         self.assertNotIn("max_chunk_days", inc)
+
+    def test_validate_extract_config_rejects_invalid_full_limits(self):
+        from copy import deepcopy
+        from src.config.settings import validate_extract_config
+
+        base = load_ingestion_config()["extract"]
+        for bad_full in (
+            "invalid",
+            {"max_batches_per_run": 0},
+            {"max_batches_per_run": True},
+            {"max_duration_minutes": 0},
+            {"max_duration_minutes": -5},
+            {"max_duration_minutes": False},
+        ):
+            with self.subTest(bad_full=bad_full):
+                extract_cfg = deepcopy(base)
+                extract_cfg["full"] = bad_full
+                with self.assertRaises(ValueError):
+                    validate_extract_config(extract_cfg)
 
     def test_ddl_creates_extract_batches_and_omits_tv_seasons(self):
         conn = get_connection()

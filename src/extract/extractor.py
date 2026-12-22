@@ -671,13 +671,16 @@ def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, s
     return session, None
 
 
-def fetch_full_batches(session, existing, part_spec, should_stop):
+def fetch_full_batches(
+    session, existing, part_spec, should_stop, *, max_batches=None, max_duration_seconds=None
+):
     total = session.index["total"]
     size = session.index["batch_size"]
     page_size = session.index["page_size"]
 
     parts = []
     pos = session.start
+    fetched_this_session = 0
     page_number, page = None, None
     resuming = bool(session.current or session.start or existing)
     while pos < total:
@@ -693,6 +696,14 @@ def fetch_full_batches(session, existing, part_spec, should_stop):
             resuming = False
         if should_stop():
             break
+        if max_batches is not None and fetched_this_session >= max_batches:
+            break
+        if (
+            parts
+            and max_duration_seconds is not None
+            and (monotonic() - session.started) >= max_duration_seconds
+        ):
+            break
         if page_number != pos // page_size:
             page_number = pos // page_size
             page = session.storage.get_json(f"{session.page_prefix}ids-{page_number:06d}.json")
@@ -702,6 +713,7 @@ def fetch_full_batches(session, existing, part_spec, should_stop):
         ids = page[offset:offset + size]
         parts.append(write_detail_part(part_spec, ids, number, key))
         pos += len(ids)
+        fetched_this_session += 1
         session.log("RUNNING", pos, total, batch=number)
     return pos, parts
 
@@ -747,8 +759,17 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
             logger=logger,
             pool=pool,
         )
+        full_cfg = cfg.get("full") or {}
+        max_batches = full_cfg.get("max_batches_per_run")
+        max_minutes = full_cfg.get("max_duration_minutes")
+        max_duration_seconds = None if max_minutes is None else float(max_minutes) * 60.0
         pos, parts = fetch_full_batches(
-            session, existing, part_spec, should_stop
+            session,
+            existing,
+            part_spec,
+            should_stop,
+            max_batches=max_batches,
+            max_duration_seconds=max_duration_seconds,
         )
         if not parts:
             return session.build_result(pos, stopped=True)

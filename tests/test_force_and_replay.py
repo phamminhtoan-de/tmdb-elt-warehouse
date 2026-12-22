@@ -220,6 +220,39 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
         self.assertEqual(self.bronze_count("manual"), 2)
         self.assertIsNone(self.store.get_watermark("movies"))
 
+    def test_full_max_batches_per_run_commits_success_and_resumes_next_session(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
+        self.cfg["extract"]["full"] = {"max_batches_per_run": 1, "max_duration_minutes": None}
+        with patch("src.extract.extractor.fetch_export_rows", return_value=[(1, 5), (2, 4), (3, 3), (4, 2)]) as export:
+            first = self.full("batch_cap_1")
+            self.assertTrue(first["stopped"])
+            self.assertEqual(first["record_count"], 2)
+            self.assertEqual(first["remaining_ids_count"], 2)
+            self.assertTrue(self.storage.exists("movies/run_id=batch_cap_1/_SUCCESS"))
+            self.assertEqual(first["load_ids"], ["batch_cap_1"])
+
+            second = self.full("batch_cap_2")
+            self.assertFalse(second["stopped"])
+            self.assertEqual(second["record_count"], 2)
+            self.assertEqual(second["remaining_ids_count"], 0)
+            self.assertTrue(self.storage.exists("movies/run_id=batch_cap_2/_SUCCESS"))
+            self.assertEqual(second["load_ids"], ["batch_cap_1", "batch_cap_2"])
+            export.assert_called_once()
+
+    def test_full_max_duration_minutes_commits_success_after_crossing_cap(self):
+        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
+        self.cfg["extract"]["full"] = {"max_batches_per_run": None, "max_duration_minutes": 1}
+        ticks = iter([0.0, 10.0, 70.0, 70.0, 70.0])
+        with (
+            patch("src.extract.extractor.fetch_export_rows", return_value=[(1, 5), (2, 4), (3, 3), (4, 2)]),
+            patch("src.extract.extractor.monotonic", side_effect=lambda: next(ticks, 70.0)),
+        ):
+            first = self.full("time_cap_1")
+        self.assertTrue(first["stopped"])
+        self.assertEqual(first["record_count"], 2)
+        self.assertEqual(first["remaining_ids_count"], 2)
+        self.assertTrue(self.storage.exists("movies/run_id=time_cap_1/_SUCCESS"))
+
     def test_replace_reloads_success_batch_without_duplicates(self):
         ext = self.extract()
         first = self.load(ext, update_watermark=False)

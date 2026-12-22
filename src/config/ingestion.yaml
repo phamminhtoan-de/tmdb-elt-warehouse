@@ -8,6 +8,9 @@ pipeline:
 
 extract:
   default_mode: full
+  full:
+    max_batches_per_run: 100
+    max_duration_minutes: null
   storage:
     bucket: tmdb-raw
     compression: snappy

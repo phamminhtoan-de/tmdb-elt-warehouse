@@ -105,6 +105,17 @@ def validate_extract_config(extract_cfg):
         min_value=1,
     )
 
+    full_cfg = extract_cfg.get("full")
+    if full_cfg is not None:
+        if not isinstance(full_cfg, dict):
+            raise ValueError("Cấu hình 'extract.full' phải là ánh xạ YAML hợp lệ")
+        max_batches = full_cfg.get("max_batches_per_run")
+        if max_batches is not None:
+            require_int(max_batches, "extract.full.max_batches_per_run", min_value=1)
+        max_minutes = full_cfg.get("max_duration_minutes")
+        if max_minutes is not None:
+            require_positive_number(max_minutes, "extract.full.max_duration_minutes")
+
     extract_entities = extract_cfg.get("entities")
     if not isinstance(extract_entities, dict) or not extract_entities:
         raise ValueError("Thiếu 'extract.entities' trong ingestion.yaml")
