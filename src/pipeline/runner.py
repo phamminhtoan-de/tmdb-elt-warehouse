@@ -1,8 +1,11 @@
 from collections import Counter
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import os
 import re
+import signal
+import threading
 from typing import Any, Callable
 import time
 from urllib.parse import unquote
@@ -281,6 +284,54 @@ def acquire_entity_session_lock(state, ctx, entity, busy_logger, results):
             state.lock_held = False
 
 
+@contextmanager
+def graceful_stop_signals(existing_should_stop=None, logger=None):
+    stop_event = threading.Event()
+    if threading.current_thread() is not threading.main_thread():
+        yield existing_should_stop or stop_event.is_set
+        return
+
+    previous_handlers = {}
+
+    def handle_signal(signum, frame):
+        if stop_event.is_set():
+            prev = previous_handlers.get(signum)
+            if callable(prev):
+                prev(signum, frame)
+            elif prev == signal.SIG_DFL:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+            return
+        stop_event.set()
+        if logger is not None:
+            logger.warning(
+                "status=STOPPING | reason=signal_%s | action=finish_current_batch_and_write_success",
+                signum,
+            )
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, handle_signal)
+        except (ValueError, OSError):
+            pass
+
+    def combined_should_stop():
+        return stop_event.is_set() or bool(existing_should_stop and existing_should_stop())
+
+    try:
+        yield combined_should_stop
+    finally:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+
+
 def execute_full_pipeline(entities, args, config, initialize):
     extracted = execute_pipeline("extract", entities, args, config=config, initialize=initialize)
     if any(result["status"] != "SUCCESS" for result in extracted.values()):
@@ -499,41 +550,48 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
                 logger=extract_logger,
             )
 
-        ctx = RunContext(
-            command=command,
-            pipeline_name=pipeline_name,
-            config=config,
-            storage=storage,
-            api_client=api_client,
-            args=args,
-            mode=mode,
-            full=full,
-            run_id=run_id,
-            run_date_utc=run_date_utc,
-            update_watermark=not args.no_watermark,
-            command_logger=command_logger,
-            load_logger=load_logger,
+        stop_cm = (
+            graceful_stop_signals(args.should_stop, logger=extract_logger)
+            if full
+            else nullcontext(args.should_stop)
         )
-
-        if not full:
-            command_logger.info(
-                "command=%s | run_id=%s | entities=%s | status=STARTED",
-                command, run_id, ",".join(entities),
+        with stop_cm as effective_should_stop:
+            effective_args = replace(args, should_stop=effective_should_stop) if full else args
+            ctx = RunContext(
+                command=command,
+                pipeline_name=pipeline_name,
+                config=config,
+                storage=storage,
+                api_client=api_client,
+                args=effective_args,
+                mode=mode,
+                full=full,
+                run_id=run_id,
+                run_date_utc=run_date_utc,
+                update_watermark=not args.no_watermark,
+                command_logger=command_logger,
+                load_logger=load_logger,
             )
 
-        if command == "load" and (planned_ids is not None or not args.run_id):
-            execute_batch_loads(state, ctx, entities, planned_ids, results)
-            log_summary(load_logger, command, run_id, results, started)
+            if not full:
+                command_logger.info(
+                    "command=%s | run_id=%s | entities=%s | status=STARTED",
+                    command, run_id, ",".join(entities),
+                )
+
+            if command == "load" and (planned_ids is not None or not args.run_id):
+                execute_batch_loads(state, ctx, entities, planned_ids, results)
+                log_summary(load_logger, command, run_id, results, started)
+                return results
+
+            for entity in entities:
+                if full and results and effective_should_stop and effective_should_stop():
+                    break
+                if execute_entity_step(state, ctx, entity, results):
+                    break
+
+            log_summary(command_logger, command, run_id, results, started, len(entities))
             return results
-
-        for entity in entities:
-            if full and results and args.should_stop and args.should_stop():
-                break
-            if execute_entity_step(state, ctx, entity, results):
-                break
-
-        log_summary(command_logger, command, run_id, results, started, len(entities))
-        return results
     finally:
         if api_client is not None:
             api_client.close()
