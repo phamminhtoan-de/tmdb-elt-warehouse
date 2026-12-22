@@ -348,21 +348,29 @@ def execute_batch_loads(state, ctx, entities, planned_ids, results):
         with acquire_entity_session_lock(state, ctx, entity, ctx.load_logger, results) as acquired:
             if not acquired:
                 continue
-            pending_items = [
-                {
-                    "entity": entity,
-                    "run_id": rid,
-                    "parquet_path": ctx.storage.build_uri(build_run_prefix(entity, rid)),
-                }
-                for rid in planned_ids
-            ]
+            if planned_ids is not None:
+                pending_items = [
+                    {
+                        "entity": entity,
+                        "run_id": rid,
+                        "parquet_path": ctx.storage.build_uri(build_run_prefix(entity, rid)),
+                    }
+                    for rid in planned_ids
+                ]
+                source_label = "planned_ids"
+            else:
+                discovered = discover_runs(ctx.storage, entity)
+                store = StateStore(state.conn, ctx.config["load"]["metadata_schema"])
+                done = store.get_successful_runs(entity, [item["run_id"] for item in discovered])
+                pending_items = [item for item in discovered if item["run_id"] not in done]
+                source_label = "minio_pending"
             if not pending_items:
                 ctx.load_logger.info("entity=%s | status=SKIPPED | reason=no_pending_batches", entity)
                 continue
 
             ctx.load_logger.info(
-                "entity=%s | status=PLANNED | source=planned_ids | batches=%d",
-                entity, len(pending_items),
+                "entity=%s | status=PLANNED | source=%s | batches=%d",
+                entity, source_label, len(pending_items),
             )
             for item in pending_items:
                 if load_one_pending_batch(state, ctx, item, results):
@@ -513,7 +521,7 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
                 command, run_id, ",".join(entities),
             )
 
-        if command == "load" and planned_ids is not None:
+        if command == "load" and (planned_ids is not None or not args.run_id):
             execute_batch_loads(state, ctx, entities, planned_ids, results)
             log_summary(load_logger, command, run_id, results, started)
             return results

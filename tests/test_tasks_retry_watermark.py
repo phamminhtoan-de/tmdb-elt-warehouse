@@ -586,7 +586,7 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "build_storage", return_value=self.storage),
             patch.object(runner, "get_connection", return_value=self.conn_b),
         ):
-            results = cli_main.main(["extract", "--entity", "movies,tv", "--run-id", "busy_test_run"])
+            results = cli_main.main(["extract", "--entity", "movies,tv"])
 
         self.assertEqual(results["movies"]["status"], "BUSY")
         self.assertEqual(results["tv"]["status"], "SUCCESS")
@@ -670,7 +670,63 @@ class TestEntityAdvisoryLocks(unittest.TestCase):
             patch.object(runner, "get_connection", return_value=self.conn_b),
             patch.object(runner, "run_extract_task", side_effect=RuntimeError("boom")),
         ):
-            res_err = cli_main.main(["extract", "--entity", "movies", "--run-id", "err_unlock"])
+            res_err = cli_main.main(["extract", "--entity", "movies"])
         self.assertEqual(res_err["movies"]["status"], "FAILED")
         self.assertTrue(try_acquire_entity_lock(self.conn_a, pipeline, "movies"))
         self.assertTrue(release_entity_lock(self.conn_a, pipeline, "movies"))
+
+    def test_cli_load_discovers_pending_batches_and_skips_success(self):
+        store_a = StateStore(self.conn_a, metadata_schema="tmp_lock_meta")
+
+        for entity, run_id, rec_id in (
+            ("movies", "m_done", 1),
+            ("movies", "m_pending", 2),
+            ("tv", "t_pending", 3),
+        ):
+            rec = make_record(rec_id, {"title": f"Item {rec_id}"}, run_id)
+            p_bytes, cnt = convert_records_to_parquet_bytes([rec])
+            key = f"{entity}/run_id={run_id}/part-00001.parquet"
+            self.storage.put_bytes(key, p_bytes)
+            self.storage.put_json(
+                f"{entity}/run_id={run_id}/_SUCCESS",
+                {
+                    "entity": entity,
+                    "run_id": run_id,
+                    "parts": [{"batch_index": 1, "object_key": key, "record_count": cnt, "soft_deleted_count": 0}],
+                    "total_records": cnt,
+                    "soft_deleted_count": 0,
+                },
+            )
+            store_a.save_checkpoint(
+                run_id=run_id,
+                entity=entity,
+                phase="detail_fetch",
+                status="COMPLETED",
+                parquet_path=f"s3://tmdb-raw/{entity}/run_id={run_id}/",
+                start_date=date(2026, 12, 10),
+                end_date=date(2026, 12, 11),
+            )
+        store_a.upsert_batch_status("m_done", "movies", "SUCCESS", records_loaded=1)
+
+        with (
+            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
+            patch.object(runner, "validate_config"),
+            patch.object(runner, "build_storage", return_value=self.storage),
+            patch.object(runner, "get_connection", return_value=self.conn_b),
+        ):
+            res_movies = cli_main.main(["load", "--entity", "movies"])
+        self.assertEqual(list(res_movies.keys()), ["movies:m_pending"])
+        self.assertEqual(res_movies["movies:m_pending"]["status"], "SUCCESS")
+
+        self.conn_b = get_connection()
+        with (
+            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
+            patch.object(runner, "validate_config"),
+            patch.object(runner, "build_storage", return_value=self.storage),
+            patch.object(runner, "get_connection", return_value=self.conn_b),
+        ):
+            res_all = cli_main.main(["load"])
+        self.assertEqual(list(res_all.keys()), ["tv:t_pending"])
+        self.assertEqual(res_all["tv:t_pending"]["status"], "SUCCESS")
+        self.assertEqual(store_a.get_watermark("movies"), date(2026, 12, 11))
+        self.assertEqual(store_a.get_watermark("tv"), date(2026, 12, 11))

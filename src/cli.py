@@ -33,25 +33,27 @@ def parse_entities(raw_entities, config):
 
 
 def build_parser():
-    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
-    common.add_argument(
+    entity_parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    entity_parser.add_argument(
         "--entity",
         action="append",
         help="Tên entity cần chạy (lặp lại hoặc phân tách dấu phẩy; mặc định toàn bộ run_order).",
     )
-    common.add_argument(
+
+    run_id_parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    run_id_parser.add_argument(
         "--run-id",
-        help="Run ID (extract/all: 1 mã, mặc định tự sinh; load: bắt buộc, 1 hoặc nhiều mã phân tách dấu phẩy).",
+        help="Run ID (bắt buộc kèm đúng 1 --entity; load: 1 hoặc nhiều mã phân tách dấu phẩy; all: 1 mã).",
     )
 
     parser = argparse.ArgumentParser(
         description="TMDB ELT Pipeline CLI (extract / load / all).",
-        parents=[common],
+        parents=[entity_parser, run_id_parser],
     )
     subparsers = parser.add_subparsers(dest="command", help="Bước cần thực thi (mặc định: all)")
-    subparsers.add_parser("all", parents=[common], help="Chạy Extract rồi Load vào PostgreSQL.")
-    subparsers.add_parser("extract", parents=[common], help="Chạy Extract từ TMDB API ra Parquet trên MinIO.")
-    subparsers.add_parser("load", parents=[common], help="Đọc các đợt Parquet từ MinIO vào PostgreSQL.")
+    subparsers.add_parser("all", parents=[entity_parser, run_id_parser], help="Chạy Extract rồi Load vào PostgreSQL.")
+    subparsers.add_parser("extract", parents=[entity_parser], help="Chạy Extract từ TMDB API ra Parquet trên MinIO.")
+    subparsers.add_parser("load", parents=[entity_parser, run_id_parser], help="Đọc các đợt Parquet từ MinIO vào PostgreSQL (mặc định tự quét batch pending).")
     return parser
 
 
@@ -64,16 +66,32 @@ def main(argv=None):
     config = runner.load_ingestion_config()
     entities = parse_entities(args.entity, config)
 
+    if command == "extract":
+        if args.run_id is not None:
+            parser.error("Lệnh 'extract' không hỗ trợ --run-id.")
+        return runner.execute_pipeline("extract", entities, runner.Options(), config=config)
+
     if command == "load":
-        run_ids = split_csv([args.run_id]) if args.run_id else []
+        if args.run_id is None:
+            return runner.execute_pipeline("load", entities, runner.Options(), config=config, planned_ids=None)
+        if not args.entity or len(entities) != 1:
+            parser.error("Khi dùng --run-id với 'load', bắt buộc truyền đúng 1 --entity.")
+        run_ids = split_csv([args.run_id])
         if not run_ids:
-            parser.error("Lệnh 'load' bắt buộc phải truyền --run-id.")
+            parser.error("Tham số --run-id không được rỗng.")
         return runner.execute_pipeline("load", entities, runner.Options(), config=config, planned_ids=run_ids)
 
-    run_id = args.run_id.strip() if args.run_id else None
-    if run_id and "," in run_id:
-        parser.error("Lệnh 'extract'/'all' chỉ nhận 1 --run-id.")
-    return runner.execute_pipeline(command, entities, runner.Options(run_id=run_id), config=config)
+    if args.run_id is not None:
+        if not args.entity or len(entities) != 1:
+            parser.error("Khi dùng --run-id với 'all', bắt buộc truyền đúng 1 --entity.")
+        run_id = args.run_id.strip()
+        if not run_id:
+            parser.error("Tham số --run-id không được rỗng.")
+        if "," in run_id:
+            parser.error("Lệnh 'all' chỉ nhận 1 --run-id.")
+    else:
+        run_id = None
+    return runner.execute_pipeline("all", entities, runner.Options(run_id=run_id), config=config)
 
 
 if __name__ == "__main__":
