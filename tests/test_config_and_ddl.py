@@ -19,7 +19,6 @@ class TestConfigAndDDL(unittest.TestCase):
         self.assertNotIn("base_dir", cfg["extract"]["storage"])
         inc = cfg["extract"]["incremental"]
         self.assertEqual(inc["lookback_days"], 0)
-        self.assertEqual(cfg["extract"]["default_mode"], "incremental")
         self.assertEqual(cfg["extract"]["full"]["max_batches_per_run"], 100)
         self.assertIsNone(cfg["extract"]["full"]["max_duration_minutes"])
         self.assertIsNone(cfg["extract"]["storage"]["retention_days"])

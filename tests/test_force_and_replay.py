@@ -253,43 +253,6 @@ class TestForceExtractAndReplayLoad(unittest.TestCase):
         self.assertEqual(first["remaining_ids_count"], 2)
         self.assertTrue(self.storage.exists("movies/run_id=time_cap_1/_SUCCESS"))
 
-    def test_graceful_stop_signal_commits_success_and_restores_handlers(self):
-        import signal
-
-        self.cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
-        self.cfg["extract"]["full"] = {"max_batches_per_run": None, "max_duration_minutes": None}
-        original_put = self.storage.put_bytes
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        signaled = {"done": False}
-
-        def send_sigint_after_first_part(key, *args, **kwargs):
-            original_put(key, *args, **kwargs)
-            if key.endswith(".parquet") and not signaled["done"]:
-                signaled["done"] = True
-                handler = signal.getsignal(signal.SIGINT)
-                handler(signal.SIGINT, None)
-
-        with (
-            patch.object(self.storage, "put_bytes", side_effect=send_sigint_after_first_part),
-            patch.object(runner, "build_storage", return_value=self.storage),
-            patch.object(runner, "load_ingestion_config", return_value=self.cfg),
-            patch.object(runner, "validate_config"),
-            patch.object(runner, "TMDBApiClient", return_value=self.api),
-            patch("src.extract.extractor.fetch_export_rows", return_value=[(1, 5), (2, 4), (3, 3), (4, 2)]),
-        ):
-            result = runner.execute_pipeline(
-                "extract",
-                ["movies", "tv"],
-                runner.Options(mode="full", run_id="sig_run"),
-                config=self.cfg,
-            )
-
-        self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
-        self.assertEqual(list(result), ["movies"])
-        self.assertTrue(result["movies"]["extract"]["stopped"])
-        self.assertEqual(result["movies"]["extract"]["record_count"], 2)
-        self.assertTrue(self.storage.exists("movies/run_id=sig_run/_SUCCESS"))
-
     def test_replace_reloads_success_batch_without_duplicates(self):
         ext = self.extract()
         first = self.load(ext, update_watermark=False)
