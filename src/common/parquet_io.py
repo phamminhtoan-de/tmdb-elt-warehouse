@@ -273,18 +273,20 @@ def upload_verified_part(storage, object_key, records, compression):
         allow_zero_records=True,
         label=object_key,
     )
-    return row_count
+    return row_count, len(parquet_bytes)
 
 
 def write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts, *, full=False):
     total_records = sum(int(part["record_count"]) for part in manifest_parts)
     soft_deleted_count = sum(int(part["soft_deleted_count"]) for part in manifest_parts)
+    total_bytes = sum(int(part.get("file_size_bytes", 0) or 0) for part in manifest_parts)
     manifest = {
         "run_id": str(run_id),
         "entity": str(entity),
         "parts": manifest_parts,
         "total_records": total_records,
         "soft_deleted_count": soft_deleted_count,
+        "total_bytes": total_bytes,
     }
     if full:
         manifest["mode"] = "full"
@@ -292,18 +294,20 @@ def write_success_manifest(storage, run_prefix, run_id, entity, manifest_parts, 
     return total_records, soft_deleted_count
 
 
-def mark_extract_batch_failed(state_store, run_id, entity, batch_index, object_key):
+def mark_file_log_failed(state_store, run_id, entity, bucket_name, file_number, object_path):
     if state_store is None:
         return
     try:
-        state_store.upsert_extract_batch_status(
+        state_store.upsert_file_log(
             run_id=run_id,
             entity=entity,
-            batch_index=batch_index,
-            object_key=object_key,
+            bucket_name=bucket_name,
+            file_number=file_number,
+            object_path=object_path,
             status="FAILED",
-            record_count=0,
+            row_count=0,
             soft_deleted_count=0,
+            file_size_bytes=0,
         )
     except Exception:
         pass
@@ -355,18 +359,23 @@ class PartWriteSpec:
 
 
 def reuse_completed_part(prior, batch_index, object_key, *, storage=None, strict_key=False):
-    if prior is None or prior.get("status") != "SUCCESS":
+    if prior is None or prior.get("status") not in {"EXTRACTED", "LOADED", "SUCCESS"}:
         return None
+    prior_key = prior.get("object_path") or prior.get("object_key")
     if strict_key:
-        if prior["object_key"] != object_key:
+        if prior_key != object_key:
             raise ExtractValidationError(f"Part mismatch: {object_key}")
     elif storage is not None and not storage.exists(object_key):
         return None
+    row_count = prior.get("row_count")
+    if row_count is None:
+        row_count = prior.get("record_count", 0)
     return {
         "batch_index": int(batch_index),
         "object_key": object_key,
-        "record_count": int(prior["record_count"]),
-        "soft_deleted_count": int(prior["soft_deleted_count"]),
+        "record_count": int(row_count or 0),
+        "soft_deleted_count": int(prior.get("soft_deleted_count", 0) or 0),
+        "file_size_bytes": int(prior.get("file_size_bytes", 0) or 0),
     }
 
 
@@ -386,18 +395,22 @@ def write_detail_part(spec, batch, batch_index, object_key):
             )
         stage = "STORAGE"
         with log_context(entity=spec.entity, batch=batch_index, batch_id=spec.run_id):
-            row_count = upload_verified_part(spec.storage, object_key, batch_records, spec.compression)
+            row_count, file_size_bytes = upload_verified_part(
+                spec.storage, object_key, batch_records, spec.compression
+            )
 
         stage = "DATABASE"
         if spec.state_store is not None:
-            spec.state_store.upsert_extract_batch_status(
+            spec.state_store.upsert_file_log(
                 run_id=spec.run_id,
                 entity=spec.entity,
-                batch_index=batch_index,
-                object_key=object_key,
-                status="SUCCESS",
-                record_count=row_count,
+                bucket_name=spec.storage.bucket,
+                file_number=batch_index,
+                object_path=object_key,
+                status="EXTRACTED",
+                row_count=row_count,
                 soft_deleted_count=soft_deleted_in_batch,
+                file_size_bytes=file_size_bytes,
             )
             spec.state_store.save_checkpoint(
                 run_id=spec.run_id,
@@ -413,11 +426,19 @@ def write_detail_part(spec, batch, batch_index, object_key):
             "object_key": object_key,
             "record_count": row_count,
             "soft_deleted_count": soft_deleted_in_batch,
+            "file_size_bytes": file_size_bytes,
         }
     except Exception:
         log_event(spec.logger, "FAILED", entity=spec.entity, run_id=spec.run_id, stage=stage,
                   batch=batch_index, object=object_key, level=logging.ERROR, exc_info=True)
-        mark_extract_batch_failed(spec.state_store, spec.run_id, spec.entity, batch_index, object_key)
+        mark_file_log_failed(
+            spec.state_store,
+            spec.run_id,
+            spec.entity,
+            spec.storage.bucket,
+            batch_index,
+            object_key,
+        )
         raise
 
 
@@ -457,12 +478,13 @@ def run_batched_fetch_minio(
 
     existing = {}
     if state_store is not None:
-        state_store.init_extract_batches(
+        state_store.init_file_logs(
             run_id,
             entity,
+            storage.bucket,
             [(batch_idx, obj_key) for batch_idx, obj_key, _ in batches],
         )
-        existing = state_store.get_extract_batches(run_id, entity)
+        existing = state_store.get_file_logs(run_id, entity)
 
     manifest_parts = []
     started = monotonic()

@@ -18,7 +18,7 @@ from src.common.parquet_io import (
     load_changed_ids_object,
     load_validated_manifest,
     make_record,
-    mark_extract_batch_failed,
+    mark_file_log_failed,
     reuse_completed_part,
     run_batched_fetch_minio,
     save_changed_ids_object,
@@ -314,36 +314,49 @@ def fetch_one_detail(
 def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
     endpoint = entity_cfg["endpoint"]
     response_key = entity_cfg.get("response_key", "genres")
-    resp = ctx.api_client.get_json(endpoint, allow_404_soft_delete=False)
-    items = validate_genres_response(resp["data"], response_key, endpoint)
-    records = [make_record(item.get("id"), item, ctx.run_id, is_deleted=False) for item in items]
-
     object_key = f"{ctx.prefix}part-00001.parquet"
     if ctx.store is not None:
-        ctx.store.init_extract_batches(ctx.run_id, ctx.entity, [(1, object_key)])
+        ctx.store.start_batch(
+            ctx.run_id,
+            ctx.entity,
+            extract_mode="full" if full else "incremental",
+            source_type="api_full_refresh",
+            watermark_start=window_end_date,
+            watermark_end=window_end_date,
+        )
 
     try:
-        count = upload_verified_part(ctx.storage, object_key, records, ctx.compression)
+        resp = ctx.api_client.get_json(endpoint, allow_404_soft_delete=False)
+        items = validate_genres_response(resp["data"], response_key, endpoint)
+        records = [make_record(item.get("id"), item, ctx.run_id, is_deleted=False) for item in items]
+
+        if ctx.store is not None:
+            ctx.store.init_file_logs(ctx.run_id, ctx.entity, ctx.storage.bucket, [(1, object_key)])
+
+        count, file_size_bytes = upload_verified_part(ctx.storage, object_key, records, ctx.compression)
         manifest_parts = [
             {
                 "batch_index": 1,
                 "object_key": object_key,
                 "record_count": count,
                 "soft_deleted_count": 0,
+                "file_size_bytes": file_size_bytes,
             }
         ]
         write_success_manifest(ctx.storage, ctx.prefix, ctx.run_id, ctx.entity, manifest_parts, full=full)
 
         run_uri = ctx.storage.build_uri(ctx.prefix)
         if ctx.store is not None:
-            ctx.store.upsert_extract_batch_status(
+            ctx.store.upsert_file_log(
                 run_id=ctx.run_id,
                 entity=ctx.entity,
-                batch_index=1,
-                object_key=object_key,
-                status="SUCCESS",
-                record_count=count,
+                bucket_name=ctx.storage.bucket,
+                file_number=1,
+                object_path=object_key,
+                status="EXTRACTED",
+                row_count=count,
                 soft_deleted_count=0,
+                file_size_bytes=file_size_bytes,
             )
             ctx.store.save_checkpoint(
                 run_id=ctx.run_id,
@@ -354,10 +367,20 @@ def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
                 start_date=window_end_date,
                 end_date=window_end_date,
             )
-    except Exception:
+            ctx.store.finish_batch(
+                ctx.run_id,
+                ctx.entity,
+                "SUCCESS",
+                total_records=count,
+                total_files=1,
+                total_bytes=file_size_bytes,
+            )
+    except Exception as exc:
         log_event(ctx.logger, "FAILED", stage="STORAGE", entity=ctx.entity, run_id=ctx.run_id,
                   batch=1, object=object_key, level=logging.ERROR, exc_info=True)
-        mark_extract_batch_failed(ctx.store, ctx.run_id, ctx.entity, 1, object_key)
+        mark_file_log_failed(ctx.store, ctx.run_id, ctx.entity, ctx.storage.bucket, 1, object_key)
+        if ctx.store is not None:
+            ctx.store.finish_batch(ctx.run_id, ctx.entity, "FAILED", error_message=str(exc))
         raise
 
     log_event(ctx.logger, "COMPLETED", entity=ctx.entity, run_id=ctx.run_id,
@@ -418,59 +441,85 @@ def extract_incremental_changes(
         max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
     )
 
+    if ctx.store is not None:
+        ctx.store.start_batch(
+            ctx.run_id,
+            ctx.entity,
+            extract_mode="incremental",
+            source_type="api_incremental",
+            watermark_start=start_date,
+            watermark_end=end_date,
+        )
+
     log_event(ctx.logger, "RESUMED" if change_list_cp else "STARTED", entity=ctx.entity,
               run_id=ctx.run_id, mode="incremental", window=f"{start_date}..{end_date}", chunks=len(date_chunks))
 
-    changed_ids, locked_batch_size = fetch_changed_ids(
-        ctx=ctx,
-        changes_endpoint=entity_cfg["changes_endpoint"],
-        date_chunks=date_chunks,
-        incremental_cfg=incremental_cfg,
-        checkpoint_cfg=checkpoint_cfg,
-        resume_cp=change_list_cp,
-        window_start_date=start_date,
-        window_end_date=end_date,
-    )
+    try:
+        changed_ids, locked_batch_size = fetch_changed_ids(
+            ctx=ctx,
+            changes_endpoint=entity_cfg["changes_endpoint"],
+            date_chunks=date_chunks,
+            incremental_cfg=incremental_cfg,
+            checkpoint_cfg=checkpoint_cfg,
+            resume_cp=change_list_cp,
+            window_start_date=start_date,
+            window_end_date=end_date,
+        )
 
-    detail_endpoint = entity_cfg["detail_endpoint"]
-    append_to_response = entity_cfg.get("append_to_response")
+        detail_endpoint = entity_cfg["detail_endpoint"]
+        append_to_response = entity_cfg.get("append_to_response")
 
-    manifest_parts = run_batched_fetch_minio(
-        items=changed_ids,
-        fetch_fn=lambda item_id: fetch_one_detail(
-            ctx.api_client,
-            detail_endpoint,
-            item_id,
-            append_to_response,
-        ),
-        batch_size=locked_batch_size,
-        max_concurrency=int(api_cfg.get("max_concurrency", 5)),
-        storage=ctx.storage,
-        run_prefix=ctx.prefix,
-        compression=ctx.compression,
-        state_store=ctx.store,
-        run_id=ctx.run_id,
-        entity=ctx.entity,
-        soft_delete_on_404=ctx.soft_delete_on_404,
-        logger=ctx.logger,
-    )
-
-    total_count, soft_deleted_count = write_success_manifest(
-        ctx.storage, ctx.prefix, ctx.run_id, ctx.entity, manifest_parts
-    )
-    run_uri = ctx.storage.build_uri(ctx.prefix)
-
-    if ctx.store is not None:
-        ctx.store.save_checkpoint(
+        manifest_parts = run_batched_fetch_minio(
+            items=changed_ids,
+            fetch_fn=lambda item_id: fetch_one_detail(
+                ctx.api_client,
+                detail_endpoint,
+                item_id,
+                append_to_response,
+            ),
+            batch_size=locked_batch_size,
+            max_concurrency=int(api_cfg.get("max_concurrency", 5)),
+            storage=ctx.storage,
+            run_prefix=ctx.prefix,
+            compression=ctx.compression,
+            state_store=ctx.store,
             run_id=ctx.run_id,
             entity=ctx.entity,
-            phase="detail_fetch",
-            status="COMPLETED",
-            last_processed_id=max(changed_ids) if changed_ids else None,
-            parquet_path=run_uri,
-            start_date=start_date,
-            end_date=end_date,
+            soft_delete_on_404=ctx.soft_delete_on_404,
+            logger=ctx.logger,
         )
+
+        total_count, soft_deleted_count = write_success_manifest(
+            ctx.storage, ctx.prefix, ctx.run_id, ctx.entity, manifest_parts
+        )
+        total_bytes = sum(int(part.get("file_size_bytes", 0) or 0) for part in manifest_parts)
+        run_uri = ctx.storage.build_uri(ctx.prefix)
+
+        if ctx.store is not None:
+            ctx.store.save_checkpoint(
+                run_id=ctx.run_id,
+                entity=ctx.entity,
+                phase="detail_fetch",
+                status="COMPLETED",
+                last_processed_id=max(changed_ids) if changed_ids else None,
+                parquet_path=run_uri,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            ctx.store.finish_batch(
+                ctx.run_id,
+                ctx.entity,
+                "SUCCESS",
+                total_records=total_count,
+                total_files=len(manifest_parts),
+                total_bytes=total_bytes,
+                watermark_start=start_date,
+                watermark_end=end_date,
+            )
+    except Exception as exc:
+        if ctx.store is not None:
+            ctx.store.finish_batch(ctx.run_id, ctx.entity, "FAILED", error_message=str(exc))
+        raise
 
     log_event(ctx.logger, "COMPLETED",
               entity=ctx.entity, run_id=ctx.run_id, mode="incremental", rows=total_count,
@@ -581,9 +630,26 @@ class FullSession:
         )
 
     def save_checkpoint(self, status, offset):
+        total = self.index["total"]
         self.store.save_checkpoint(
-            self.run_id, self.entity, "full_ids", status, chunk_index=offset,
-            parquet_path=self.index_uri, start_date=self.day, end_date=self.day,
+            self.run_id,
+            self.entity,
+            "full_ids",
+            status,
+            chunk_index=offset,
+            parquet_path=self.index_uri,
+            start_date=self.day,
+            end_date=self.day,
+            extract_mode="full",
+            source_type="api_full_export",
+            extra={
+                "index_uri": self.index_uri,
+                "offset": offset,
+                "total_ids": total,
+                "has_remaining_ids": offset < total,
+                "index_completed": offset >= total,
+                "run_uri": self.uri,
+            },
         )
 
     def build_result(self, done, *, processed=0, reason=None, **extra):
@@ -730,64 +796,102 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
     total, size = session.index["total"], session.index["batch_size"]
     if session.start == total or (session.current and session.current["status"] == "COMPLETED"):
         return session.build_result(session.start)
+
+    store.start_batch(
+        session.run_id,
+        entity,
+        extract_mode="full",
+        source_type="api_full_export",
+        watermark_start=session.day,
+        watermark_end=session.day,
+    )
     if not session.current:
         session.save_checkpoint("IN_PROGRESS", session.start)
 
     processed, reason = 0, None
-    existing = store.get_extract_batches(session.run_id, entity)
-    if storage.exists(session.prefix + "_SUCCESS"):
-        session.log("RESUMED", phase="manifest")
-        manifest = load_validated_manifest(
-            storage, session.uri, entity=entity, run_id=session.run_id
-        )
-        if manifest.get("mode") != "full":
-            raise ExtractValidationError(f"Run ID already in use: {session.run_id}")
-        parts = manifest["parts"]
-        pos = min(total, session.start + size * len(parts))
-        count, deleted = manifest["total_records"], manifest["soft_deleted_count"]
-    else:
-        part_spec = PartWriteSpec(
-            fetch_fn=fetch_fn,
-            max_concurrency=int(cfg.get("api", {}).get("max_concurrency", 5)),
-            storage=storage,
-            run_prefix=session.prefix,
-            compression=cfg.get("storage", {}).get("compression", "snappy"),
-            state_store=store,
-            run_id=session.run_id,
-            entity=entity,
-            soft_delete_on_404=(config["load"].get("append") or {}).get("soft_delete_on_404", True),
-            logger=logger,
-            pool=pool,
-        )
-        full_cfg = cfg.get("full") or {}
-        max_batches = full_cfg.get("max_batches_per_run")
-        max_minutes = full_cfg.get("max_duration_minutes")
-        max_duration_seconds = None if max_minutes is None else float(max_minutes) * 60.0
-        pos, parts, processed, reason = fetch_full_batches(
-            session,
-            existing,
-            part_spec,
-            should_stop,
-            max_batches=max_batches,
-            max_duration_seconds=max_duration_seconds,
-        )
-        if not parts:
-            return session.build_result(pos, stopped=True, reason=reason)
-        if existing:
-            present = set(storage.list_keys(session.prefix)) if hasattr(storage, "list_keys") else None
-            for part in parts:
-                key = part["object_key"]
-                if not (key in present if present is not None else storage.exists(key)):
-                    raise ExtractValidationError(f"Missing part: {key}")
-        count, deleted = write_success_manifest(
-            storage, session.prefix, session.run_id, entity, parts, full=True
-        )
+    try:
+        existing = store.get_file_logs(session.run_id, entity)
+        if storage.exists(session.prefix + "_SUCCESS"):
+            session.log("RESUMED", phase="manifest")
+            manifest = load_validated_manifest(
+                storage, session.uri, entity=entity, run_id=session.run_id
+            )
+            if manifest.get("mode") != "full":
+                raise ExtractValidationError(f"Run ID already in use: {session.run_id}")
+            parts = manifest["parts"]
+            pos = min(total, session.start + size * len(parts))
+            count, deleted = manifest["total_records"], manifest["soft_deleted_count"]
+            total_bytes = int(
+                manifest.get("total_bytes")
+                or sum(int(part.get("file_size_bytes", 0) or 0) for part in parts)
+            )
+        else:
+            part_spec = PartWriteSpec(
+                fetch_fn=fetch_fn,
+                max_concurrency=int(cfg.get("api", {}).get("max_concurrency", 5)),
+                storage=storage,
+                run_prefix=session.prefix,
+                compression=cfg.get("storage", {}).get("compression", "snappy"),
+                state_store=store,
+                run_id=session.run_id,
+                entity=entity,
+                soft_delete_on_404=(config["load"].get("append") or {}).get("soft_delete_on_404", True),
+                logger=logger,
+                pool=pool,
+            )
+            full_cfg = cfg.get("full") or {}
+            max_batches = full_cfg.get("max_batches_per_run")
+            max_minutes = full_cfg.get("max_duration_minutes")
+            max_duration_seconds = None if max_minutes is None else float(max_minutes) * 60.0
+            pos, parts, processed, reason = fetch_full_batches(
+                session,
+                existing,
+                part_spec,
+                should_stop,
+                max_batches=max_batches,
+                max_duration_seconds=max_duration_seconds,
+            )
+            if not parts:
+                store.finish_batch(
+                    session.run_id,
+                    entity,
+                    "STOPPED",
+                    total_records=0,
+                    total_files=0,
+                    total_bytes=0,
+                )
+                return session.build_result(pos, stopped=True, reason=reason)
+            if existing:
+                present = set(storage.list_keys(session.prefix)) if hasattr(storage, "list_keys") else None
+                for part in parts:
+                    key = part["object_key"]
+                    if not (key in present if present is not None else storage.exists(key)):
+                        raise ExtractValidationError(f"Missing part: {key}")
+            count, deleted = write_success_manifest(
+                storage, session.prefix, session.run_id, entity, parts, full=True
+            )
+            total_bytes = sum(int(part.get("file_size_bytes", 0) or 0) for part in parts)
 
-    store.save_checkpoint(
-        session.run_id, entity, "detail_fetch", "COMPLETED", chunk_index=pos,
-        parquet_path=session.uri, start_date=session.day, end_date=session.day,
-    )
-    session.save_checkpoint("COMPLETED", pos)
+        store.save_checkpoint(
+            session.run_id, entity, "detail_fetch", "COMPLETED", chunk_index=pos,
+            parquet_path=session.uri, start_date=session.day, end_date=session.day,
+            extract_mode="full", source_type="api_full_export",
+        )
+        session.save_checkpoint("COMPLETED", pos)
+        store.finish_batch(
+            session.run_id,
+            entity,
+            "SUCCESS",
+            total_records=count,
+            total_files=len(parts),
+            total_bytes=total_bytes,
+            watermark_start=session.day,
+            watermark_end=session.day,
+        )
+    except Exception as exc:
+        store.finish_batch(session.run_id, entity, "FAILED", error_message=str(exc))
+        raise
+
     return session.build_result(
         pos, stopped=pos < total, record_count=count, soft_deleted_count=deleted,
         processed=processed, reason=reason,
