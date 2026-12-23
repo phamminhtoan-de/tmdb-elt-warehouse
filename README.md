@@ -51,7 +51,7 @@ flowchart TD
         E["bronze (4 bảng JSONB)"] -->|dbt| F["silver_stg (4) → silver_int (7)"]
         F --> G["gold_core (9 bảng Star Schema)"]
         G --> H["gold_analytics (7 bảng OBT)"]
-        M["metadata (checkpoint, batch, watermark)"]
+        M["metadata (batch_log, file_log, transform_log)"]
     end
     D --> E
     B -.-> M
@@ -109,10 +109,10 @@ tmdb_elt_warehouse/
 ### 6.1. Đồng bộ incremental hằng ngày (`source=api`, `mode=incremental`)
 1. `execution_plan` sinh mã đợt (`run_id`) và lập kế hoạch chạy theo danh sách `entities`.
 2. `init_infra` đảm bảo bucket MinIO, schema `bronze` và các bảng `metadata` đã tồn tại.
-3. Với `movie_genres`, pipeline gọi thẳng `/genre/movie/list`. Với `movies`, `tv`, `people`, pipeline đọc mốc `pipeline_watermarks`, chia cửa sổ tối đa 14 ngày để gọi `/changes`, gộp ID trùng và gọi API chi tiết theo batch 100 ID.
-4. Mỗi batch được ghi thành `part-*.parquet`, đọc lại để kiểm tra schema/số dòng và cập nhật `metadata.extract_batches`.
-5. Khi xong toàn bộ batch, pipeline ghi manifest `_SUCCESS` và đánh dấu checkpoint `COMPLETED`.
-6. `load_bronze` đọc các part trong `_SUCCESS`, nạp bằng `COPY` vào `bronze`, đối soát số dòng, cập nhật `metadata.ingestion_batches` và `pipeline_watermarks`.
+3. Với `movie_genres`, pipeline gọi thẳng `/genre/movie/list`. Với `movies`, `tv`, `people`, pipeline đọc mốc watermark từ `metadata.batch_log`, chia cửa sổ tối đa 14 ngày để gọi `/changes`, gộp ID trùng và gọi API chi tiết theo batch 100 ID.
+4. Mỗi batch được ghi thành `part-*.parquet`, đọc lại để kiểm tra schema/số dòng/dung lượng và cập nhật `metadata.file_log`.
+5. Khi xong toàn bộ batch, pipeline ghi manifest `_SUCCESS`, lưu checkpoint JSONB và đánh dấu `metadata.batch_log` là `SUCCESS`.
+6. `load_bronze` đọc danh sách file từ `metadata.file_log` (tự đồng bộ từ `_SUCCESS` nếu chưa có trong DB), nạp bằng `COPY` vào `bronze`, đối soát số dòng, cập nhật `metadata.file_log` (`LOADED`), `metadata.transform_log` (`raw → bronze`) và bật `watermark_applied=true` trên `metadata.batch_log`.
 7. Nếu có ít nhất một batch thực sự được nạp và `stop_after` cho phép, Airflow chạy tiếp từng model `silver_layer` rồi `gold_layer` bằng `dbt build`.
 
 ### 6.2. Thu thập toàn bộ (`source=api`, `mode=full`)
@@ -134,51 +134,55 @@ tmdb_elt_warehouse/
 
 ## 7. Cơ sở dữ liệu (Database)
 
-### 7.1. Schema `metadata` (theo dõi trạng thái)
+### 7.1. Schema `metadata` (3 bảng: `batch_log`, `file_log`, `transform_log`)
 
-**`metadata.pipeline_watermarks`**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `entity` | `TEXT` | Khóa chính (`movie_genres`, `movies`, `tv`, `people`) |
-| `sync_date` | `DATE` | Ngày UTC đã đồng bộ gần nhất |
-| `sync_at` | `TIMESTAMPTZ` | Thời điểm cập nhật watermark |
-| `run_id` | `TEXT` | Mã đợt đã đẩy watermark |
-
-**`metadata.pipeline_checkpoints`**
+**`metadata.batch_log`** (quản lý đợt extract, watermark, checkpoint JSONB và retry)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `run_id` | `TEXT` | Khóa chính (cùng `entity`, `phase`) |
-| `entity` | `TEXT` | Tên entity |
-| `phase` | `TEXT` | Giai đoạn: `full_ids`, `change_list`, `detail_fetch` |
-| `chunk_index` | `INT` | Vị trí batch/offset đã xử lý |
-| `last_successful_page` | `INT` | Trang cuối gọi thành công (pha `change_list`) |
-| `last_processed_id` | `BIGINT` | ID cuối cùng đã xử lý |
-| `parquet_path` | `TEXT` | URI MinIO (`s3://...`) của index hoặc thư mục đợt |
-| `start_date`, `end_date` | `DATE` | Cửa sổ ngày UTC của đợt |
-| `status` | `TEXT` | `IN_PROGRESS`, `COMPLETED`, `FAILED` |
-| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật gần nhất |
+| `batch_id` | `TEXT` | Khóa chính dạng `{entity}:{run_id}` (VD: `movies:tmdb_20261223`) |
+| `run_id` | `TEXT` | Mã đợt chạy, khớp đường dẫn MinIO và cột `bronze.*.batch_id` (`UNIQUE(entity_name, run_id)`) |
+| `source_name` | `TEXT` | Tên nguồn (`tmdb`) |
+| `entity_name` | `TEXT` | Tên entity (`movie_genres`, `movies`, `tv`, `people`) |
+| `source_type` | `TEXT` | `api_incremental`, `api_full_export`, `api_full_refresh`, `parquet_sync`, `legacy_bronze` |
+| `extract_mode` | `TEXT` | `incremental` hoặc `full` |
+| `watermark_start`, `watermark_end` | `TIMESTAMPTZ` | Cửa sổ ngày UTC của đợt |
+| `watermark_applied` | `BOOLEAN` | `TRUE` chỉ sau khi Load Bronze thành công và `update_watermark=true` |
+| `checkpoint` | `JSONB` | Trạng thái resume (`change_list`, `detail_fetch`, hoặc `full_ids` kèm `offset`, `has_remaining_ids`) |
+| `status` | `TEXT` | `RUNNING`, `SUCCESS`, `STOPPED`, `FAILED` |
+| `total_records`, `total_files`, `total_bytes` | `BIGINT`, `INT`, `BIGINT` | Tổng số dòng, số file Parquet và dung lượng của batch |
+| `retry_count` | `INT` | Số lần chạy lại batch từng `FAILED` |
+| `started_at`, `finished_at` | `TIMESTAMPTZ` | Thời điểm bắt đầu / kết thúc |
+| `error_message` | `TEXT` | Thông báo lỗi gần nhất (nếu `FAILED`) |
 
-**`metadata.extract_batches`**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `run_id`, `entity`, `batch_index` | `TEXT`, `TEXT`, `INT` | Khóa chính phức hợp |
-| `object_key` | `TEXT` | Đường dẫn file `part-*.parquet` trên MinIO |
-| `record_count` | `INT` | Số bản ghi trong part |
-| `soft_deleted_count` | `INT` | Số bản ghi 404 (đánh dấu xóa) |
-| `status` | `TEXT` | `PENDING`, `SUCCESS`, `FAILED` |
-| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật |
-
-**`metadata.ingestion_batches`**
+**`metadata.file_log`** (quản lý chi tiết từng file Parquet trên MinIO)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `batch_id`, `entity` | `TEXT`, `TEXT` | Khóa chính phức hợp |
-| `status` | `TEXT` | `PENDING`, `RUNNING`, `SUCCESS`, `FAILED` |
-| `records_loaded` | `INT` | Số dòng đã nạp vào `bronze` |
-| `updated_at` | `TIMESTAMPTZ` | Thời điểm cập nhật |
+| `file_id` | `BIGSERIAL` | Khóa chính tự tăng |
+| `batch_id` | `TEXT` | Khóa ngoại tham chiếu `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
+| `bucket_name`, `object_path` | `TEXT` | Bucket và đường dẫn file `part-*.parquet` trên MinIO (`UNIQUE`) |
+| `file_number` | `INT` | Thứ tự file trong batch (`UNIQUE(batch_id, file_number)`) |
+| `row_count` | `BIGINT` | Số bản ghi trong file |
+| `soft_deleted_count` | `INT` | Số bản ghi HTTP 404 (đánh dấu xóa) |
+| `file_size_bytes` | `BIGINT` | Dung lượng file Parquet (bytes) |
+| `schema_version` | `INT` | Phiên bản schema Parquet (mặc định `1`) |
+| `status` | `TEXT` | `PENDING`, `EXTRACTED`, `LOADED`, `FAILED` |
+| `created_at`, `updated_at` | `TIMESTAMPTZ` | Thời điểm tạo / cập nhật |
+
+**`metadata.transform_log`** (quản lý toàn bộ luồng `raw → bronze → silver → gold`)
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `transform_id` | `BIGSERIAL` | Khóa chính tự tăng |
+| `batch_id` | `TEXT` | Khóa ngoại tham chiếu `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
+| `model_name` | `TEXT` | Tên model (`bronze_<entity>`, `stg_*`, `int_*`, `dim_*`, `fct_*`, `bridge_*`, `mart_*`) |
+| `source_layer`, `target_layer` | `TEXT` | Lớp nguồn/đích (`raw`, `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`) |
+| `source_loaded_at` | `TIMESTAMPTZ` | Mốc `MAX(bronze.loaded_at)` để phát hiện batch bị replace |
+| `input_records`, `output_records`, `inserted_records`, `updated_records`, `rejected_records` | `BIGINT` | Số dòng đầu vào, đầu ra, chèn, cập nhật, bị loại |
+| `status` | `TEXT` | `PENDING`, `RUNNING`, `SUCCESS`, `FAILED`, `STALE` |
+| `started_at`, `finished_at` | `TIMESTAMPTZ` | Thời điểm bắt đầu / kết thúc |
+| `error_message` | `TEXT` | Thông báo lỗi (nếu `FAILED`) |
 
 ### 7.2. Schema `bronze` (4 bảng: `movie_genres`, `movies`, `tv`, `people`)
 
@@ -324,7 +328,7 @@ docker compose up -d --build
 {"source": "api", "mode": "incremental", "entities": ["movie_genres", "movies"], "stop_after": "gold"}
 ```
 
-3. Kiểm tra file `_SUCCESS` trên MinIO Console (<http://localhost:9001>) và trạng thái nạp trong `metadata.ingestion_batches`.
+3. Kiểm tra file `_SUCCESS` trên MinIO Console (<http://localhost:9001>) và trạng thái nạp trong `metadata.transform_log` (`target_layer = 'bronze'`).
 
 **Bằng CLI cục bộ (chỉ chạy đến tầng Bronze):**
 
@@ -356,8 +360,8 @@ python -m src.cli logs --run-id a8f1c2
 ## 10. Quy tắc nghiệp vụ (Business Rules)
 
 - **Chốt đợt bằng `_SUCCESS`:** `load` và `scan_minio` chỉ nhận các thư mục trên MinIO đã có manifest `_SUCCESS`; dữ liệu đang ghi dở không được nạp.
-- **Chống nạp trùng:** Mỗi cặp `(entity, batch_id)` đã có `status = 'SUCCESS'` trong `metadata.ingestion_batches` sẽ được bỏ qua, trừ khi bật `replace=true` (với nguồn Parquet) hoặc `force=true` (với API incremental).
-- **Watermark chặt:** Chỉ cập nhật `pipeline_watermarks` cho API incremental không chỉ định `start_date`/`end_date` (hoặc Parquet khi bật `update_watermark=yes` và có `end_date`/`synced_date`). Chế độ `full` không đẩy watermark incremental.
+- **Chống nạp trùng:** Mỗi batch `bronze_<entity>` đã có `status = 'SUCCESS'` trong `metadata.transform_log` (`target_layer = 'bronze'`) sẽ được bỏ qua, trừ khi bật `replace=true` (với nguồn Parquet) hoặc `force=true` (với API incremental). Khi `replace=true`, các dòng downstream của batch đó sẽ bị đánh dấu `STALE`.
+- **Watermark chặt:** Chỉ bật `watermark_applied = true` trên `metadata.batch_log` cho API incremental không chỉ định `start_date`/`end_date` (hoặc Parquet khi bật `update_watermark=yes` và có `end_date`/`synced_date`). Chế độ `full` không đẩy watermark incremental.
 - **Xử lý bản ghi xóa & nội dung người lớn:** HTTP 404 khi gọi API chi tiết ghi `is_deleted=true` (theo `load.append.soft_delete_on_404: true`) để Silver loại khỏi bảng active. Chế độ `full` bỏ qua mọi ID có `adult=true`.
 - **Khử trùng theo ngày:** Ngày snapshot lấy từ `extracted_at` theo UTC; mỗi phim/TV có tối đa một bản ghi mỗi ngày trong `fct_*_daily_snapshot` (bản mới nhất trong ngày đó).
 - **Giới hạn phiên `full`** mặc định không giới hạn số batch hoặc thời lượng. Compose đặt `stop_grace_period: 60s`.

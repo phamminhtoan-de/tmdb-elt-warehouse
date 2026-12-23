@@ -10,6 +10,8 @@ from src.common.parquet_io import (
     make_record, validate_run_parquet_dataset,
 )
 from src.extract.api_client import ExtractValidationError
+from src.load.load_bronze import load_parquet_to_target
+from src.load.state_store import StateStore
 from src.tasks import run_load_task
 from src.config.settings import (
     REQUIRED_ENTITIES, load_ingestion_config, validate_extract_config, validate_required_entities,
@@ -104,14 +106,18 @@ class TestExtract(unittest.TestCase):
                 store, date(2026, 12, 7), "incremental", storage,
             )
 
-        batches = store.get_extract_batches("run_resume", "movies")
-        self.assertEqual((batches[1]["status"], batches[2]["status"]), ("SUCCESS", "FAILED"))
+        batches = store.get_file_logs("run_resume", "movies")
+        self.assertEqual((batches[1]["status"], batches[2]["status"]), ("EXTRACTED", "FAILED"))
+        failed_batch = store.get_batch("run_resume", "movies")
+        self.assertEqual(failed_batch["status"], "FAILED")
+        self.assertEqual(failed_batch["retry_count"], 0)
+        self.assertIn("Simulated API failure for 3", failed_batch["error_message"])
 
         cfg["extract"]["checkpoint"]["detail_batch_size"] = 99
         api_retry = FakeApiClient(changed_ids=[999])
         resume_cps = {
-            "change_list": store.checkpoints[("run_resume", "movies", "change_list")],
-            "detail_fetch": store.checkpoints[("run_resume", "movies", "detail_fetch")],
+            "change_list": store.get_checkpoint("run_resume", "movies", "change_list"),
+            "detail_fetch": store.get_checkpoint("run_resume", "movies", "detail_fetch"),
         }
         resumed = extract_entity(
             "movies", "run_resume", "2026-12-08", cfg, api_retry,
@@ -120,6 +126,14 @@ class TestExtract(unittest.TestCase):
         self.assertFalse(any(ep.endswith("/changes") for ep, _ in api_retry.calls))
         self.assertEqual(sorted(ep for ep, _ in api_retry.calls), ["/movie/3", "/movie/4"])
         self.assertEqual(resumed["record_count"], 4)
+        recovered_batch = store.get_batch("run_resume", "movies")
+        self.assertEqual(recovered_batch["status"], "SUCCESS")
+        self.assertEqual(recovered_batch["retry_count"], 1)
+        self.assertIsNone(recovered_batch["error_message"])
+        self.assertGreater(recovered_batch["total_bytes"], 0)
+        recovered_files = store.get_file_logs("run_resume", "movies")
+        self.assertEqual((recovered_files[1]["status"], recovered_files[2]["status"]), ("EXTRACTED", "EXTRACTED"))
+        self.assertGreater(recovered_files[2]["file_size_bytes"], 0)
 
         empty = extract_entity(
             "movies", "run_empty", "2026-12-08", cfg, FakeApiClient(changed_ids=[]),
@@ -183,9 +197,25 @@ class TestExtract(unittest.TestCase):
             db = state.return_value
             db.get_checkpoint.return_value = store.get_checkpoint("r", "movies", "detail_fetch")
             db.lock_batch_for_load.return_value = {"status": "PENDING"}
+            db.get_file_logs.return_value = store.get_file_logs("r", "movies")
             result = run_load_task("movies", "r", conn=conn, config=cfg, storage=storage)
             db.get_checkpoint.assert_called_once_with("r", "movies", "detail_fetch")
             read.assert_called_once_with("movies/run_id=r/_SUCCESS")
+            db.sync_batch_from_manifest.assert_called_once()
+            db.mark_files_loaded.assert_called_once()
+            db.upsert_bronze_transform_status.assert_any_call(
+                "r",
+                "movies",
+                "SUCCESS",
+                input_records=3,
+                output_records=3,
+                inserted_records=3,
+                updated_records=0,
+                rejected_records=0,
+                target_schema="bronze",
+                target_table="movies",
+                cur=cur,
+            )
             db.update_watermark.assert_called_once_with("movies", date(2026, 12, 8), "r", cur=cur)
         self.assertEqual(cur.copy_expert.call_count, 2)
         self.assertEqual(result["records_loaded"], 3)
@@ -232,3 +262,145 @@ class TestExtract(unittest.TestCase):
         self.assertTrue(timed["stopped"])
         self.assertEqual((timed["record_count"], timed["remaining_ids_count"]), (2, 2))
         self.assertTrue(storage.exists("movies/run_id=time_cap/_SUCCESS"))
+        timed_batch = store.get_batch("time_cap", "movies")
+        self.assertEqual(timed_batch["status"], "SUCCESS")
+        self.assertFalse(timed_batch["watermark_applied"])
+        self.assertTrue(timed_batch["checkpoint"]["full_ids"]["has_remaining_ids"])
+        self.assertIsNone(store.get_batch("slice_empty", "movies"))
+
+        stop_calls = iter([False, False, False, True])
+        with patch("src.extract.extract_tmdb.fetch_export_rows", return_value=[(1, 5)]):
+            cfg["extract"]["full"] = {"max_batches_per_run": 1, "max_duration_minutes": None}
+            stopped_after_start = extract_entity(
+                "movies", "slice_stopped", "2026-12-08", cfg, api, store, None, "full", storage,
+                force=True, should_stop=lambda: next(stop_calls, True),
+            )
+        self.assertTrue(stopped_after_start["stopped"])
+        self.assertEqual(store.get_batch("slice_stopped", "movies")["status"], "STOPPED")
+
+    def test_load_syncs_manifest_marks_loaded_and_invalidates_downstream_on_replace(self):
+        cfg = load_ingestion_config()
+        storage = FakeMinioStorage()
+        extract_store = InMemoryStateStore()
+        extract_entity(
+            "movies", "legacy_run", "2026-12-08", cfg, FakeApiClient([10, 20]),
+            extract_store, None, "incremental", storage,
+        )
+        manifest = storage.get_json("movies/run_id=legacy_run/_SUCCESS")
+
+        # Load into a fresh metadata store simulating dropped/recreated metadata tables.
+        fresh_store = InMemoryStateStore()
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = (2,)
+        cur.rowcount = 2
+        load_parquet_to_target(
+            conn,
+            "movies",
+            "s3://tmdb-raw/movies/run_id=legacy_run/",
+            "legacy_run",
+            cfg["load"],
+            state_store=fresh_store,
+            synced_date=date(2026, 12, 8),
+            storage=storage,
+            manifest=manifest,
+        )
+        batch = fresh_store.get_batch("legacy_run", "movies")
+        self.assertEqual(batch["source_type"], "parquet_sync")
+        self.assertTrue(batch["watermark_applied"])
+        self.assertEqual(fresh_store.get_watermark("movies"), date(2026, 12, 8))
+        self.assertEqual(fresh_store.get_file_logs("legacy_run", "movies")[1]["status"], "LOADED")
+        self.assertGreater(fresh_store.get_file_logs("legacy_run", "movies")[1]["file_size_bytes"], 0)
+        bronze_tr = fresh_store.transforms[("movies:legacy_run", "bronze_movies", "bronze")]
+        self.assertEqual((bronze_tr["status"], bronze_tr["output_records"]), ("SUCCESS", 2))
+
+        # Simulate an older backfill batch not advancing watermark, and replace invalidating downstream.
+        fresh_store.transforms[("movies:legacy_run", "stg_movies", "silver_stg")] = {
+            "status": "SUCCESS",
+            "target_layer": "silver_stg",
+        }
+        fresh_store.start_batch(
+            "older_run", "movies", extract_mode="incremental", source_type="api_incremental"
+        )
+        self.assertFalse(fresh_store.update_watermark("movies", date(2026, 12, 5), "older_run"))
+        self.assertEqual(fresh_store.get_watermark("movies"), date(2026, 12, 8))
+
+        load_parquet_to_target(
+            conn,
+            "movies",
+            "s3://tmdb-raw/movies/run_id=legacy_run/",
+            "legacy_run",
+            cfg["load"],
+            state_store=fresh_store,
+            synced_date=date(2026, 12, 8),
+            storage=storage,
+            manifest=manifest,
+            replace=True,
+        )
+        self.assertEqual(
+            fresh_store.transforms[("movies:legacy_run", "stg_movies", "silver_stg")]["status"],
+            "STALE",
+        )
+
+    def test_state_store_sql_uses_only_three_metadata_tables(self):
+        class _DummySql:
+            def __init__(self):
+                self.queries = []
+                self.last = ""
+            def execute(self, q, p=()):
+                self.last = str(q)
+                self.queries.append(self.last)
+            def fetchone(self):
+                if "SELECT run_id, checkpoint" in self.last:
+                    return ("r1", {"phase": "full_ids", "full_ids": {"status": "IN_PROGRESS"}}, None, None)
+                if "SELECT checkpoint" in self.last:
+                    return ({}, None, None)
+                if "to_regclass" in self.last:
+                    return ("metadata.transform_log",)
+                if "MAX(watermark_end)" in self.last:
+                    return (date(2026, 12, 8),)
+                return ("PENDING", 0)
+            def fetchall(self):
+                return []
+            rowcount = 1
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        dummy_cur = _DummySql()
+        dummy_conn = MagicMock()
+        dummy_conn.cursor.return_value = dummy_cur
+
+        store = StateStore(dummy_conn, metadata_schema="metadata")
+        store.start_batch("r1", "movies", extract_mode="incremental", source_type="api_incremental")
+        store.finish_batch("r1", "movies", "SUCCESS", total_records=5, total_files=1, total_bytes=123)
+        store.get_watermark("movies")
+        store.update_watermark("movies", date(2026, 12, 8), "r1")
+        store.save_checkpoint("r1", "movies", "detail_fetch", "IN_PROGRESS", last_processed_id=10)
+        store.get_checkpoint("r1", "movies", "detail_fetch")
+        store.get_latest_full_checkpoint("movies")
+        store.get_pending_full_runs("movies", "s3://tmdb-raw/movies/run_id=r1/full_ids.json")
+        store.init_file_logs("r1", "movies", "tmdb-raw", [(1, "movies/run_id=r1/part-00001.parquet")])
+        store.get_file_logs("r1", "movies")
+        store.upsert_file_log("r1", "movies", "tmdb-raw", 1, "p", "EXTRACTED", row_count=5, file_size_bytes=123)
+        store.mark_files_loaded("r1", "movies", file_sizes={1: 123})
+        store.get_successful_runs("movies", ["r1"])
+        store.lock_batch_for_load("r1", "movies", dummy_cur)
+        store.upsert_bronze_transform_status(
+            "r1", "movies", "SUCCESS", input_records=5, output_records=5,
+            inserted_records=5, target_schema="bronze", target_table="movies", cur=dummy_cur,
+        )
+        store.mark_downstream_transforms_stale("r1", "movies", dummy_cur)
+
+        joined = "\n".join(dummy_cur.queries)
+        for forbidden in (
+            "pipeline_watermarks",
+            "pipeline_checkpoints",
+            "extract_batches",
+            "ingestion_batches",
+            "v_entity_watermarks",
+        ):
+            self.assertNotIn(forbidden, joined)
+        for required in ("batch_log", "file_log", "transform_log"):
+            self.assertIn(required, joined)
