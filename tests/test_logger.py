@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from src import cli
 from src.common.minio_client import StorageHttpClient, StorageRetry
+from src.common.parquet_io import convert_records_to_parquet_bytes, make_record
 from src.extract.api_client import TMDBApiClient
+from src.load.load_bronze import load_parquet_to_target
 from src.logger import (
     airflow_context,
     duration,
@@ -56,6 +58,33 @@ class TestLogger(unittest.TestCase):
         self.assertNotIn("run_id", last)
         self.assertNotIn("entity", last)
         self.assertEqual(duration(90061), "25:01:01")
+
+    def test_load_logs_each_file_before_reading_it(self):
+        stream, path = self.capture()
+        keys = [f"people/run_id=r1/part-{i:05d}.parquet" for i in (1, 2)]
+        manifest = {"parts": [{"object_key": key} for key in keys], "total_records": 2}
+        storage = Mock()
+
+        def read_part(key):
+            self.assertIn(f"Batch 01/17 | LOADING | file={key}", stream.getvalue().splitlines()[-1])
+            return convert_records_to_parquet_bytes([make_record(keys.index(key) + 1, {}, "r1")])[0]
+
+        storage.get_bytes.side_effect = read_part
+        store = Mock()
+        store.lock_batch_for_load.return_value = {"status": "PENDING"}
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (2,)
+        config = {"target_schema": "bronze", "entities": {"people": {"table": "people"}}}
+        with log_context(run_id="pipeline", batch=1, total_batches=17):
+            load_parquet_to_target(
+                conn, "people", "s3://raw/people/run_id=r1/", "r1", config,
+                state_store=store, storage=storage, manifest=manifest,
+            )
+        records = list(map(json.loads, path.read_text("utf8").splitlines()))
+        self.assertEqual([r["status"] for r in records], ["STARTED", "LOADING", "LOADING", "COMPLETED"])
+        self.assertEqual([r["file"] for r in records if "file" in r], keys)
+        self.assertIn("Batch 01/17 | STARTED | target=bronze.people | files=2", stream.getvalue())
+        self.assertIn("Batch 01/17 | COMPLETED | target=bronze.people | 2 rows", stream.getvalue())
 
     def test_airflow_metadata_and_timezone_render(self):
         stream, path = self.capture()

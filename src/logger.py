@@ -163,7 +163,10 @@ def render_event(data, *, color=False, airflow=False, merged=False):
         if data.get("entity"):
             parts.append(paint(f"{data['entity']:<12}", 1))
         if data.get("batch") is not None:
-            parts.append(f"Batch {data['batch']:03d}")
+            if data.get("total_batches") is not None:
+                parts.append(f"Batch {data['batch']:02d}/{data['total_batches']:02d}")
+            else:
+                parts.append(f"Batch {data['batch']:03d}")
         if status and event != "batch_processed":
             parts.append(paint(status, {"COMPLETED": 32, "FAILED": 31, "SKIPPED": 90,
                                         "STOPPED": 33, "BUSY": 33}.get(status, 36)))
@@ -178,7 +181,7 @@ def render_event(data, *, color=False, airflow=False, merged=False):
         if "attempt" in data and "max_retries" in data and "wait_s" in data:
             parts.append(f"Retry {data['attempt']}/{data['max_retries']}")
             parts.append(f"wait={data['wait_s']:g}s")
-        for key in ("phase", "reason", "target", "rows", "rows_loaded", "batches", "object",
+        for key in ("phase", "reason", "target", "files", "file", "rows", "rows_loaded", "batches", "object",
                     "endpoint", "retries", "chunks", "unique_ids", "window", "deleted", "timeout_s"):
             if key in data:
                 if key in ("rows", "rows_loaded"):

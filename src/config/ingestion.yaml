@@ -17,8 +17,9 @@ extract:
     retention_days: null
   api:
     timeout_seconds: 15
-    max_concurrency: 20
-    requests_per_second: 30
+    max_concurrency: 7
+    requests_per_second: 10
+
     retry:
       max_retries: 5
       base_delay_seconds: 1.0

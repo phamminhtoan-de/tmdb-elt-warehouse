@@ -128,12 +128,14 @@ class LoadSpec:
     replace: bool
 
 
-def copy_manifest_parts(cur, storage, manifest, spec):
+def copy_manifest_parts(cur, storage, manifest, spec, log):
     raw_rows_read = 0
     eligible_rows_loaded = 0
 
     for part in manifest["parts"]:
         object_key = part["object_key"]
+        log_event(log, "LOADING", entity=spec.entity, run_id=spec.run_id, mode=spec.mode,
+                  batch_id=spec.batch_id, file=object_key)
         try:
             data = storage.get_bytes(object_key)
         except FileNotFoundError as exc:
@@ -215,7 +217,7 @@ def run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
                   phase="replace", batch_id=spec.batch_id, deleted=deleted,
                   target=f"{spec.target_schema}.{spec.target_table}")
 
-    eligible_rows_loaded = copy_manifest_parts(cur, storage, manifest, spec)
+    eligible_rows_loaded = copy_manifest_parts(cur, storage, manifest, spec, log)
 
     if spec.verify_post:
         actual_count = count_loaded_batch_rows(
@@ -285,7 +287,8 @@ def load_parquet_to_target(
         verify_post=verify_post,
         replace=replace,
     )
-    log_event(log, "STARTED", entity=entity, run_id=run_id, mode=mode, target=f"{target_schema}.{target_table}")
+    log_event(log, "STARTED", entity=entity, run_id=run_id, mode=mode,
+              target=f"{target_schema}.{target_table}", files=len(manifest["parts"]))
     prior_success = False
 
     try:

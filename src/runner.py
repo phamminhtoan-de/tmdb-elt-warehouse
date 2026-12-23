@@ -429,9 +429,10 @@ def execute_batch_loads(state, ctx, entities, planned_ids, results):
                 log_event(ctx.load_logger, "SKIPPED", entity=entity, reason="no_pending_batches")
                 continue
 
-            log_event(ctx.load_logger, "PLANNED", entity=entity, source=source_label, batches=len(pending_items))
-            for item in pending_items:
-                with log_context(entity=entity, batch_id=item["run_id"]):
+            total_batches = len(pending_items)
+            log_event(ctx.load_logger, "PLANNED", entity=entity, source=source_label, batches=total_batches)
+            for batch, item in enumerate(pending_items, start=1):
+                with log_context(entity=entity, batch_id=item["run_id"], batch=batch, total_batches=total_batches):
                     if load_one_pending_batch(state, ctx, item, results):
                         break
 
