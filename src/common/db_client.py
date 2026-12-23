@@ -99,6 +99,109 @@ def validate_identifier(name):
     return name
 
 
+def seed_legacy_bronze_batches(
+    conn,
+    target_schema="bronze",
+    metadata_schema="metadata",
+    entities=("movie_genres", "movies", "tv", "people"),
+):
+    target_schema = validate_identifier(target_schema)
+    metadata_schema = validate_identifier(metadata_schema)
+    with conn.cursor() as cur:
+        for entity in entities:
+            entity_name = validate_identifier(entity)
+            cur.execute(
+                "SELECT to_regclass(%s)",
+                (f'"{target_schema}"."{entity_name}"',),
+            )
+            if cur.fetchone()[0] is None:
+                continue
+
+            model_name = f"bronze_{entity_name}"
+            cur.execute(
+                sql.SQL(
+                    """
+                    INSERT INTO {metadata}.batch_log (
+                        batch_id,
+                        run_id,
+                        source_name,
+                        entity_name,
+                        source_type,
+                        extract_mode,
+                        status,
+                        total_records,
+                        started_at,
+                        finished_at
+                    )
+                    SELECT
+                        %s || ':' || b.batch_id,
+                        b.batch_id,
+                        'tmdb',
+                        %s,
+                        'legacy_bronze',
+                        'incremental',
+                        'SUCCESS',
+                        COUNT(*),
+                        COALESCE(MIN(b.extracted_at), NOW()),
+                        COALESCE(MAX(b.loaded_at), NOW())
+                    FROM {bronze}.{table} AS b
+                    WHERE b.batch_id IS NOT NULL
+                    GROUP BY b.batch_id
+                    ON CONFLICT (batch_id) DO NOTHING
+                    """
+                ).format(
+                    metadata=sql.Identifier(metadata_schema),
+                    bronze=sql.Identifier(target_schema),
+                    table=sql.Identifier(entity_name),
+                ),
+                (entity_name, entity_name),
+            )
+            cur.execute(
+                sql.SQL(
+                    """
+                    INSERT INTO {metadata}.transform_log (
+                        batch_id,
+                        model_name,
+                        source_layer,
+                        target_layer,
+                        source_loaded_at,
+                        input_records,
+                        output_records,
+                        inserted_records,
+                        updated_records,
+                        rejected_records,
+                        status,
+                        started_at,
+                        finished_at
+                    )
+                    SELECT
+                        %s || ':' || b.batch_id,
+                        %s,
+                        'raw',
+                        'bronze',
+                        MAX(b.loaded_at),
+                        COUNT(*),
+                        COUNT(*),
+                        COUNT(*),
+                        0,
+                        0,
+                        'SUCCESS',
+                        COALESCE(MIN(b.loaded_at), NOW()),
+                        COALESCE(MAX(b.loaded_at), NOW())
+                    FROM {bronze}.{table} AS b
+                    WHERE b.batch_id IS NOT NULL
+                    GROUP BY b.batch_id
+                    ON CONFLICT (batch_id, model_name, target_layer) DO NOTHING
+                    """
+                ).format(
+                    metadata=sql.Identifier(metadata_schema),
+                    bronze=sql.Identifier(target_schema),
+                    table=sql.Identifier(entity_name),
+                ),
+                (entity_name, model_name),
+            )
+
+
 def initialize_warehouse_schemas(
     conn,
     sql_path=SQL_INIT_PATH,
@@ -111,13 +214,17 @@ def initialize_warehouse_schemas(
 
     query = sql.SQL(ddl_sql).format(
         metadata=sql.Identifier(metadata_schema),
-        metadata_literal=sql.Literal(metadata_schema),
         bronze=sql.Identifier(target_schema),
     )
 
     with conn:
         with conn.cursor() as cur:
             cur.execute(query)
+        seed_legacy_bronze_batches(
+            conn,
+            target_schema=target_schema,
+            metadata_schema=metadata_schema,
+        )
 
 
 def compute_entity_lock_key(pipeline_name, entity):

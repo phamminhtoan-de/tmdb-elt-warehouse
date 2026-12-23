@@ -1,104 +1,101 @@
 CREATE SCHEMA IF NOT EXISTS {metadata};
 CREATE SCHEMA IF NOT EXISTS {bronze};
 
-CREATE TABLE IF NOT EXISTS {metadata}.pipeline_watermarks (
-    entity TEXT PRIMARY KEY,
-    sync_date DATE NOT NULL,
-    sync_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    run_id TEXT NOT NULL
-);
+-- Drop legacy metadata objects and dbt helper ledger tables cleanly.
+DROP VIEW IF EXISTS {metadata}.v_entity_watermarks;
+DROP TABLE IF EXISTS {metadata}.pipeline_watermarks;
+DROP TABLE IF EXISTS {metadata}.pipeline_checkpoints;
+DROP TABLE IF EXISTS {metadata}.extract_batches;
+DROP TABLE IF EXISTS {metadata}.ingestion_batches;
 
--- Upgrade existing watermark tables in the same transaction as initialization.
 DO $$
-DECLARE
-    target_rel regclass := format('%I.pipeline_watermarks', {metadata_literal})::regclass;
 BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'last_synced_date' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'sync_date' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE {metadata}.pipeline_watermarks RENAME COLUMN last_synced_date TO sync_date;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'synced_date' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'sync_date' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE {metadata}.pipeline_watermarks RENAME COLUMN synced_date TO sync_date;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'updated_at' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'sync_at' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE {metadata}.pipeline_watermarks RENAME COLUMN updated_at TO sync_at;
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'last_run_id' AND NOT attisdropped
-    ) AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = target_rel
-          AND attname = 'run_id' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE {metadata}.pipeline_watermarks RENAME COLUMN last_run_id TO run_id;
+    IF to_regnamespace('silver_int') IS NOT NULL THEN
+        DROP TABLE IF EXISTS silver_int.int_movies_latest_batches;
+        DROP TABLE IF EXISTS silver_int.int_movies_daily_dedup_batches;
+        DROP TABLE IF EXISTS silver_int.int_tv_latest_batches;
+        DROP TABLE IF EXISTS silver_int.int_tv_daily_dedup_batches;
     END IF;
 END $$;
 
-CREATE TABLE IF NOT EXISTS {metadata}.pipeline_checkpoints (
-    run_id TEXT NOT NULL,
-    entity TEXT NOT NULL,
-    phase TEXT NOT NULL,
-    chunk_index INT NOT NULL DEFAULT 0,
-    last_successful_page INT NOT NULL DEFAULT 0,
-    last_processed_id BIGINT,
-    parquet_path TEXT,
-    start_date DATE,
-    end_date DATE,
-    status TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (run_id, entity, phase)
+CREATE TABLE IF NOT EXISTS {metadata}.batch_log (
+    batch_id           TEXT PRIMARY KEY,
+    run_id             TEXT NOT NULL,
+    source_name        TEXT NOT NULL DEFAULT 'tmdb',
+    entity_name        TEXT NOT NULL,
+    source_type        TEXT NOT NULL,
+    extract_mode       TEXT NOT NULL,
+
+    watermark_start    TIMESTAMPTZ,
+    watermark_end      TIMESTAMPTZ,
+    watermark_applied  BOOLEAN NOT NULL DEFAULT FALSE,
+    checkpoint         JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+
+    status             TEXT NOT NULL,
+    total_records      BIGINT NOT NULL DEFAULT 0,
+    total_files        INT NOT NULL DEFAULT 0,
+    total_bytes        BIGINT NOT NULL DEFAULT 0,
+
+    retry_count        INT NOT NULL DEFAULT 0,
+    started_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at        TIMESTAMPTZ,
+    error_message      TEXT,
+
+    UNIQUE (entity_name, run_id)
 );
 
-ALTER TABLE {metadata}.pipeline_checkpoints ADD COLUMN IF NOT EXISTS start_date DATE;
-ALTER TABLE {metadata}.pipeline_checkpoints ADD COLUMN IF NOT EXISTS end_date DATE;
+CREATE INDEX IF NOT EXISTS idx_batch_log_watermark
+    ON {metadata}.batch_log (entity_name, watermark_end DESC)
+    WHERE watermark_applied = TRUE;
 
-CREATE TABLE IF NOT EXISTS {metadata}.ingestion_batches (
-    batch_id TEXT NOT NULL,
-    entity TEXT NOT NULL,
-    status TEXT NOT NULL,
-    records_loaded INT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (batch_id, entity)
-);
+CREATE INDEX IF NOT EXISTS idx_batch_log_full_latest
+    ON {metadata}.batch_log (entity_name, started_at DESC)
+    WHERE extract_mode = 'full';
 
-CREATE TABLE IF NOT EXISTS {metadata}.extract_batches (
-    run_id TEXT NOT NULL,
-    entity TEXT NOT NULL,
-    batch_index INT NOT NULL,
-    object_key TEXT NOT NULL,
-    record_count INT NOT NULL DEFAULT 0,
+CREATE TABLE IF NOT EXISTS {metadata}.file_log (
+    file_id            BIGSERIAL PRIMARY KEY,
+    batch_id           TEXT NOT NULL REFERENCES {metadata}.batch_log(batch_id) ON DELETE CASCADE,
+    bucket_name        TEXT NOT NULL,
+    object_path        TEXT NOT NULL,
+    file_number        INT NOT NULL,
+
+    row_count          BIGINT NOT NULL DEFAULT 0,
     soft_deleted_count INT NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (run_id, entity, batch_index)
+    file_size_bytes    BIGINT NOT NULL DEFAULT 0,
+    schema_version     INT NOT NULL DEFAULT 1,
+
+    status             TEXT NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    UNIQUE (batch_id, file_number),
+    UNIQUE (bucket_name, object_path)
 );
 
-ALTER TABLE {metadata}.extract_batches ADD COLUMN IF NOT EXISTS soft_deleted_count INT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS {metadata}.transform_log (
+    transform_id       BIGSERIAL PRIMARY KEY,
+    batch_id           TEXT NOT NULL REFERENCES {metadata}.batch_log(batch_id) ON DELETE CASCADE,
+    model_name         TEXT NOT NULL,
+    source_layer       TEXT NOT NULL,
+    target_layer       TEXT NOT NULL,
+    source_loaded_at   TIMESTAMPTZ,
+
+    input_records      BIGINT,
+    output_records     BIGINT,
+    inserted_records   BIGINT,
+    updated_records    BIGINT,
+    rejected_records   BIGINT,
+
+    status             TEXT NOT NULL,
+    started_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at        TIMESTAMPTZ,
+    error_message      TEXT,
+
+    UNIQUE (batch_id, model_name, target_layer)
+);
+
+CREATE INDEX IF NOT EXISTS idx_transform_log_lookup
+    ON {metadata}.transform_log (model_name, target_layer, status);
 
 CREATE TABLE IF NOT EXISTS {bronze}.movie_genres (
     id BIGINT,
