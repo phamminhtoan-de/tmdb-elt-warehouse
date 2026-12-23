@@ -128,11 +128,33 @@ class LoadSpec:
     replace: bool
 
 
-def copy_manifest_parts(cur, storage, manifest, spec, log):
+def resolve_load_parts(store, manifest, spec, cur):
+    files = store.get_file_logs(spec.run_id, spec.entity, cur=cur)
+    if isinstance(files, dict) and files:
+        return [
+            {
+                "file_number": int(file_number),
+                "object_key": entry["object_path"],
+                "record_count": entry.get("row_count"),
+            }
+            for file_number, entry in sorted(files.items())
+        ]
+    return [
+        {
+            "file_number": int(part.get("batch_index", idx) or idx),
+            "object_key": part["object_key"],
+            "record_count": part.get("record_count"),
+        }
+        for idx, part in enumerate(manifest["parts"], start=1)
+    ]
+
+
+def copy_manifest_parts(cur, storage, parts, manifest_total, spec, log):
     raw_rows_read = 0
     eligible_rows_loaded = 0
+    file_sizes = {}
 
-    for part in manifest["parts"]:
+    for part in parts:
         object_key = part["object_key"]
         log_event(log, "LOADING", entity=spec.entity, run_id=spec.run_id, mode=spec.mode,
                   batch_id=spec.batch_id, file=object_key)
@@ -140,6 +162,7 @@ def copy_manifest_parts(cur, storage, manifest, spec, log):
             data = storage.get_bytes(object_key)
         except FileNotFoundError as exc:
             raise ParquetValidationError(f"Thiếu file part trên MinIO: {object_key}") from exc
+        file_sizes[int(part["file_number"])] = len(data)
         table, part_rows = load_validated_parquet_table(
             data,
             expected_count=part.get("record_count"),
@@ -164,13 +187,12 @@ def copy_manifest_parts(cur, storage, manifest, spec, log):
                 )
         del table
 
-    manifest_total = int(manifest["total_records"])
     if raw_rows_read != manifest_total:
         raise ParquetValidationError(
             f"Tổng số dòng trong các part ({raw_rows_read}) không khớp manifest ({manifest_total}) tại {spec.parquet_path}"
         )
 
-    return eligible_rows_loaded
+    return raw_rows_read, eligible_rows_loaded, file_sizes
 
 
 def delete_batch_rows(cur, target_schema, target_table, batch_id):
@@ -183,7 +205,7 @@ def delete_batch_rows(cur, target_schema, target_table, batch_id):
 
 
 def handle_load_failure(
-    conn, store, target_schema, target_table, entity, batch_id, log, mark_failed=True
+    conn, store, target_schema, target_table, entity, batch_id, log, mark_failed=True, error_message=None
 ):
     log_event(log, "FAILED", entity=entity, run_id=batch_id, target=f"{target_schema}.{target_table}",
               phase="rollback", level=logging.ERROR, exc_info=True)
@@ -200,7 +222,12 @@ def handle_load_failure(
         return
 
     try:
-        store.upsert_batch_status(batch_id, entity, "FAILED", records_loaded=0)
+        store.upsert_bronze_transform_status(
+            batch_id,
+            entity,
+            "FAILED",
+            error_message=error_message,
+        )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -209,15 +236,19 @@ def handle_load_failure(
 
 
 def run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
-    store.upsert_batch_status(spec.batch_id, spec.entity, "RUNNING", records_loaded=0, cur=cur)
+    store.upsert_bronze_transform_status(spec.batch_id, spec.entity, "RUNNING", cur=cur)
 
     if spec.replace:
         deleted = delete_batch_rows(cur, spec.target_schema, spec.target_table, spec.batch_id)
+        store.mark_downstream_transforms_stale(spec.batch_id, spec.entity, cur=cur)
         log_event(log, "RUNNING", entity=spec.entity, run_id=spec.run_id, mode=spec.mode,
                   phase="replace", batch_id=spec.batch_id, deleted=deleted,
                   target=f"{spec.target_schema}.{spec.target_table}")
 
-    eligible_rows_loaded = copy_manifest_parts(cur, storage, manifest, spec, log)
+    parts = resolve_load_parts(store, manifest, spec, cur)
+    raw_rows_read, eligible_rows_loaded, file_sizes = copy_manifest_parts(
+        cur, storage, parts, int(manifest["total_records"]), spec, log
+    )
 
     if spec.verify_post:
         actual_count = count_loaded_batch_rows(
@@ -231,11 +262,18 @@ def run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
             batch_id=spec.batch_id,
         )
 
-    store.upsert_batch_status(
+    store.mark_files_loaded(spec.batch_id, spec.entity, file_sizes=file_sizes, cur=cur)
+    store.upsert_bronze_transform_status(
         spec.batch_id,
         spec.entity,
         "SUCCESS",
-        records_loaded=eligible_rows_loaded,
+        input_records=raw_rows_read,
+        output_records=eligible_rows_loaded,
+        inserted_records=eligible_rows_loaded,
+        updated_records=0,
+        rejected_records=max(0, raw_rows_read - eligible_rows_loaded),
+        target_schema=spec.target_schema,
+        target_table=spec.target_table,
         cur=cur,
     )
 
@@ -293,6 +331,15 @@ def load_parquet_to_target(
 
     try:
         with conn.cursor() as cur:
+            store.sync_batch_from_manifest(
+                batch_id,
+                entity,
+                getattr(storage, "bucket", ""),
+                manifest,
+                parquet_path=parquet_path,
+                synced_date=synced_date,
+                cur=cur,
+            )
             existing = store.lock_batch_for_load(batch_id, entity, cur=cur)
             prior_success = existing["status"] == "SUCCESS"
             if prior_success and not replace:
@@ -321,7 +368,7 @@ def load_parquet_to_target(
             "skipped": False,
             "batch_id": batch_id,
         }
-    except Exception:
+    except Exception as exc:
         handle_load_failure(
             conn,
             store,
@@ -331,5 +378,6 @@ def load_parquet_to_target(
             batch_id,
             log,
             mark_failed=not (replace and prior_success),
+            error_message=str(exc),
         )
         raise
