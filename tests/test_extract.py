@@ -31,8 +31,11 @@ class TestExtract(unittest.TestCase):
         self.assertEqual(validate_required_entities(cfg), ["movie_genres", "movies", "tv", "people"])
         self.assertEqual(REQUIRED_ENTITIES, ("movie_genres", "movies", "tv", "people"))
         self.assertEqual(cfg["extract"]["storage"]["bucket"], "tmdb-raw")
-        self.assertIsNone(cfg["extract"]["full"]["max_batches_per_run"])
+        self.assertEqual(cfg["extract"]["full"]["max_batches_per_run"], 300)
         self.assertIsNone(cfg["extract"]["full"]["max_duration_minutes"])
+        unlimited = deepcopy(cfg["extract"])
+        unlimited["full"]["max_batches_per_run"] = None
+        validate_extract_config(unlimited)
 
         for bad_full in (
             "invalid",
