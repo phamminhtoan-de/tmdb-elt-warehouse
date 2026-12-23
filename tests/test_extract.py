@@ -5,14 +5,16 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from src.common.parquet import (
+from src.common.parquet_io import (
     PARQUET_SCHEMA, convert_records_to_parquet_bytes, load_validated_parquet_table,
     make_record, validate_run_parquet_dataset,
 )
 from src.extract.api_client import ExtractValidationError
-from src.pipeline.tasks import REQUIRED_ENTITIES, run_load_task, validate_required_entities
-from src.config.settings import load_ingestion_config, validate_extract_config
-from src.extract.extractor import (
+from src.tasks import run_load_task
+from src.config.settings import (
+    REQUIRED_ENTITIES, load_ingestion_config, validate_extract_config, validate_required_entities,
+)
+from src.extract.extract_tmdb import (
     TMDB_MAX_CHANGES_WINDOW_DAYS,
     compute_date_window,
     extract_entity,
@@ -146,7 +148,7 @@ class TestExtract(unittest.TestCase):
         def run(run_id, day):
             return extract_entity("movies", run_id, day, cfg, api, store, None, "full", storage)
 
-        with patch("src.extract.extractor.fetch_export_rows", side_effect=[[(1, 5), (2, 4)], [(3, 1)]]) as export:
+        with patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=[[(1, 5), (2, 4)], [(3, 1)]]) as export:
             self.assertTrue(run("first", "2026-12-08")["stopped"])
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 1)
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 0)
@@ -160,7 +162,7 @@ class TestExtract(unittest.TestCase):
         cfg = load_ingestion_config()
         storage, store, api = FakeMinioStorage(), InMemoryStateStore(), FakeApiClient()
         unavailable = requests.HTTPError(response=MagicMock(status_code=404))
-        with patch("src.extract.extractor.fetch_export_rows", side_effect=[unavailable, [(1, 5)]]) as export:
+        with patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=[unavailable, [(1, 5)]]) as export:
             for run_id in ("a", "b"):
                 extract_entity("movies", run_id, "2026-12-08", cfg, api, store, None, "full", storage)
         self.assertEqual(export.call_count, 2)
@@ -175,7 +177,7 @@ class TestExtract(unittest.TestCase):
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
         cur.fetchone.return_value = (3,)
-        with patch("src.pipeline.tasks.StateStore") as state, patch.object(
+        with patch("src.tasks.StateStore") as state, patch.object(
             storage, "get_json", wraps=storage.get_json
         ) as read:
             db = state.return_value
@@ -197,7 +199,7 @@ class TestExtract(unittest.TestCase):
         store = InMemoryStateStore()
         api = FakeApiClient()
 
-        with patch("src.extract.extractor.fetch_export_rows", return_value=[(2, 3), (1, 1), (8, 4), (5, 3), (8, 1)]) as export:
+        with patch("src.extract.extract_tmdb.fetch_export_rows", return_value=[(2, 3), (1, 1), (8, 4), (5, 3), (8, 1)]) as export:
             stopped = extract_entity(
                 "movies", "slice_empty", "2026-12-08", cfg, api, store, None, "full", storage,
                 should_stop=lambda: True,
@@ -221,8 +223,8 @@ class TestExtract(unittest.TestCase):
         ticks = iter([0.0, 10.0, 70.0, 70.0, 70.0])
         cfg["extract"]["full"] = {"max_batches_per_run": None, "max_duration_minutes": 1}
         with (
-            patch("src.extract.extractor.fetch_export_rows", return_value=[(1, 5), (2, 4), (3, 3), (4, 2)]),
-            patch("src.extract.extractor.monotonic", side_effect=lambda: next(ticks, 70.0)),
+            patch("src.extract.extract_tmdb.fetch_export_rows", return_value=[(1, 5), (2, 4), (3, 3), (4, 2)]),
+            patch("src.extract.extract_tmdb.monotonic", side_effect=lambda: next(ticks, 70.0)),
         ):
             timed = extract_entity(
                 "movies", "time_cap", "2026-12-08", cfg, api, store, None, "full", storage, force=True

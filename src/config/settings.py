@@ -9,7 +9,7 @@ ENV_PATH = BASE_DIR / ".env"
 LOG_DIR = BASE_DIR / "logs"
 CONFIG_DIR = BASE_DIR / "src" / "config"
 INGESTION_CONFIG_PATH = CONFIG_DIR / "ingestion.yaml"
-SQL_INIT_PATH = BASE_DIR / "src" / "sql" / "init_metadata_and_targets.sql"
+SQL_INIT_PATH = BASE_DIR / "src" / "sql" / "001_init_metadata_and_targets.sql"
 
 load_dotenv(ENV_PATH)
 
@@ -197,3 +197,23 @@ def validate_config(config=None, *, require_api=True):
         raise ValueError(f"Cấu hình DB_PORT không hợp lệ: {DB_PORT!r}") from exc
     if port <= 0 or port > 65535:
         raise ValueError(f"Cấu hình DB_PORT phải nằm trong khoảng 1..65535, nhận được: {port}")
+
+
+REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "people")
+
+
+def validate_required_entities(config, required_entities=REQUIRED_ENTITIES):
+    run_order = (config.get("pipeline") or {}).get("run_order") or []
+    extract_entities = (config.get("extract") or {}).get("entities") or {}
+    load_entities = (config.get("load") or {}).get("entities") or {}
+
+    missing_order = [e for e in required_entities if e not in run_order]
+    missing_extract = [e for e in required_entities if e not in extract_entities]
+    missing_load = [e for e in required_entities if e not in load_entities]
+
+    if missing_order or missing_extract or missing_load:
+        raise ValueError(
+            f"Thiếu bảng bắt buộc trong cấu hình | run_order={missing_order} | "
+            f"extract={missing_extract} | load={missing_load}"
+        )
+    return list(run_order)

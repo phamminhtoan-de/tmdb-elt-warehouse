@@ -73,7 +73,7 @@ flowchart TD
 ```text
 tmdb_elt_warehouse/
 ├── dags/
-│   └── DAG_pipeline.py                # DAG chính tmdb_elt_pipeline
+│   └── tmdb_elt_dag.py                # DAG chính tmdb_elt_pipeline
 ├── dbt_transform/
 │   ├── dbt_project.yml                # Cấu hình schema và materialization
 │   ├── macros/
@@ -85,16 +85,17 @@ tmdb_elt_warehouse/
 │           ├── core/                  # 9 model dim_*, fct_*, bridge_* (gold_core)
 │           └── analytics/             # 7 model mart_*_analytics (gold_analytics)
 ├── src/
-│   ├── cli.py                         # Giao diện dòng lệnh extract / load / all
-│   ├── logger.py                      # Logging UTC có xoay vòng file
-│   ├── common/                        # MinIO, Parquet, kết nối PostgreSQL và retry
+│   ├── cli.py                         # Giao diện dòng lệnh extract / load / all / logs
+│   ├── logger.py                      # Logging UTC JSONL có xoay vòng file
+│   ├── runner.py                      # Lập kế hoạch (DAG) và điều phối pipeline
+│   ├── tasks.py                       # Khởi tạo hạ tầng, chạy extract và load
+│   ├── common/                        # db_client, minio_client, parquet_io
 │   ├── config/
 │   │   ├── ingestion.yaml             # Cấu hình entity, mode, giới hạn phiên, retry
 │   │   └── settings.py                # Đọc .env và kiểm tra cấu hình
-│   ├── extract/                       # TMDB API client, extractor, MinIO writer
-│   ├── load/                          # Loader COPY và state_store
-│   ├── pipeline/                      # Runner, tasks và ops_plan
-│   └── sql/                           # Khởi tạo schema và nâng cấp bảng watermark
+│   ├── extract/                       # api_client, extract_tmdb
+│   ├── load/                          # load_bronze, state_store
+│   └── sql/                           # 001_init_metadata_and_targets.sql
 ├── tests/                             # Unit tests thuần (unittest, không cần DB/Airflow)
 ├── .env.example                       # Biến môi trường mẫu
 ├── docker-compose.yml                 # MinIO, Airflow DB, Airflow
@@ -368,7 +369,7 @@ python -m src.cli logs --run-id a8f1c2
 ## 11. Quy ước lập trình (Coding Conventions)
 
 - **Đặt tên model dbt theo tầng:** `stg_*` (staging), `int_*` (intermediate), `dim_*` / `fct_*` / `bridge_*` (gold core), `mart_*_analytics` (gold analytics).
-- **Tổ chức mã nguồn:** Tách rõ trách nhiệm theo package trong `src/`: `config/`, `common/`, `extract/`, `load/`, `pipeline/`, `sql/`.
+- **Tổ chức mã nguồn:** Tách rõ trách nhiệm trong `src/`: `cli.py`, `logger.py`, `runner.py`, `tasks.py`, cùng các package `config/`, `common/`, `extract/`, `load/`, `sql/`.
 - **Logging và retry:** Ghi mỗi sự kiện thành một dòng JSON theo UTC vào `logs/ingestion.log` (Airflow) và `logs/cli/ingestion.log` (CLI). File xoay vòng ở 5 MiB, giữ 5 bản sao. Lần ghi đầu tiên sau nâng cấp chuyển log văn bản cũ sang bản sao .1 theo quy tắc xoay vòng. Retry có backoff cho HTTP, MinIO và PostgreSQL.
 - **Git commit:** Theo định dạng Conventional Commits nhỏ gọn theo từng tác vụ (`feat(scope):`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
 - **Kiểm thử:** Viết test bằng thư viện chuẩn `unittest` trong `tests/` và khai báo `data_tests` (`not_null`, `unique`, `relationships`, `unique_combination_of_columns`) trong các file `*.yml` của dbt.

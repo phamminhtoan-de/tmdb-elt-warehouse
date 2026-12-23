@@ -11,8 +11,8 @@ import time
 
 from src.config.settings import LOG_DIR
 from src.logger import INGESTION_LOG_FILENAME, redact, render_event, short_id, show_progress
-from src.pipeline import runner
-from src.pipeline.runner import split_csv
+from src import runner
+from src.runner import split_csv
 
 
 def get_cli_exit_code(run_results):

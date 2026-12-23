@@ -12,21 +12,21 @@ from typing import Any
 
 import requests
 
-from src.common.minio_client import parse_s3_uri
-from src.extract.minio_writer import (
+from src.common.minio_client import build_run_prefix, parse_s3_uri
+from src.common.parquet_io import (
     PartWriteSpec,
     load_changed_ids_object,
+    load_validated_manifest,
+    make_record,
     mark_extract_batch_failed,
     reuse_completed_part,
     run_batched_fetch_minio,
-    build_run_prefix,
     save_changed_ids_object,
     upload_verified_part,
     write_detail_part,
     write_success_manifest,
 )
 from src.logger import get_ingestion_logger, log_event
-from src.common.parquet import load_validated_manifest, make_record
 from src.extract.api_client import ExtractValidationError, validate_changes_page, validate_genres_response
 
 TMDB_MAX_CHANGES_WINDOW_DAYS = 14

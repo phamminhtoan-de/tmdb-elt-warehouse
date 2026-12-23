@@ -9,7 +9,7 @@ from time import monotonic
 from psycopg2 import sql
 
 from src.logger import get_ingestion_logger, log_event
-from src.common.parquet import (
+from src.common.parquet_io import (
     ParquetValidationError,
     load_validated_parquet_table,
 )

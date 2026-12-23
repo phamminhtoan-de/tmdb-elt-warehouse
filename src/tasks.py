@@ -4,40 +4,25 @@ from src.config.settings import (
     MINIO_ENDPOINT,
     MINIO_SECRET_KEY,
     MINIO_SECURE,
+    REQUIRED_ENTITIES,
     SQL_INIT_PATH,
+    validate_required_entities,
 )
-from src.extract.extractor import (
+from src.extract.extract_tmdb import (
     extract_entity,
     parse_utc_date,
     get_utc_today,
 )
-from src.extract.minio_writer import build_run_prefix
-from src.common.connections import initialize_warehouse_schemas
-from src.load.loader import load_parquet_to_target
+from src.common.db_client import initialize_warehouse_schemas
+from src.load.load_bronze import load_parquet_to_target
 from src.logger import get_ingestion_logger, log_event
-from src.common.minio_client import MinioStorage, is_s3_uri
+from src.common.minio_client import MinioStorage, build_run_prefix, is_s3_uri
 from src.load.state_store import StateStore
-from src.common.parquet import load_validated_manifest, validate_run_parquet_dataset
-from src.extract.api_client import ExtractValidationError
-
-REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "people")
-
-
-def validate_required_entities(config, required_entities=REQUIRED_ENTITIES):
-    run_order = (config.get("pipeline") or {}).get("run_order") or []
-    extract_entities = (config.get("extract") or {}).get("entities") or {}
-    load_entities = (config.get("load") or {}).get("entities") or {}
-
-    missing_order = [e for e in required_entities if e not in run_order]
-    missing_extract = [e for e in required_entities if e not in extract_entities]
-    missing_load = [e for e in required_entities if e not in load_entities]
-
-    if missing_order or missing_extract or missing_load:
-        raise ExtractValidationError(
-            f"Thiếu bảng bắt buộc trong cấu hình | run_order={missing_order} | "
-            f"extract={missing_extract} | load={missing_load}"
-        )
-    return list(run_order)
+from src.common.parquet_io import (
+    ExtractValidationError,
+    load_validated_manifest,
+    validate_run_parquet_dataset,
+)
 
 
 def reuse_completed_extract(

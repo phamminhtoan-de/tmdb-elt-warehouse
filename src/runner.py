@@ -1,14 +1,12 @@
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import logging
 import re
-from typing import Any, Callable
 import time
+from typing import Any, Callable
 from urllib.parse import unquote
-
-from src.extract.minio_writer import build_run_prefix
 
 from src.config.settings import (
     TMDB_ACCESS_TOKEN,
@@ -16,24 +14,138 @@ from src.config.settings import (
     load_ingestion_config,
     validate_config,
 )
-from src.extract.api_client import TMDBApiClient
-from src.common.connections import (
-    RETRYABLE_DB_ERRORS,
-    compute_backoff_delay,
-    get_connection,
-    is_connection_alive,
-    parse_retry_config,
-    release_entity_lock,
-    try_acquire_entity_lock,
-    wait_for_entity_lock,
-)
 from src.logger import current_context, get_ingestion_logger, log_context, log_event, redact
-from src.load.state_store import StateStore
-from src.pipeline.tasks import build_storage, initialize_database_task, reset_extract, run_extract_task, run_load_task
-from src.extract.extractor import parse_utc_date
-from src.common.parquet import load_validated_manifest
 
+VALID_MODES = ("incremental", "full")
+VALID_RELOAD_SCOPES = ("pending_only", "specific_runs", "date_range", "all")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:=-]+$")
 RUN_KEY_RE = re.compile(r"^(?P<entity>[^/]+)/run_id=(?P<run_id>[^/]+)/_SUCCESS$")
+
+
+class PlanError(ValueError):
+    pass
+
+
+def parse_entities(raw, valid_entities):
+    selected = []
+    for item in raw or []:
+        name = str(item).strip()
+        if name and name not in selected:
+            selected.append(name)
+    if not selected:
+        raise PlanError("Param 'entities' không được rỗng")
+    invalid = [name for name in selected if name not in valid_entities]
+    if invalid:
+        raise PlanError(f"Entity không hợp lệ: {', '.join(invalid)}")
+    return selected
+
+
+def parse_date(value, name):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise PlanError(f"Param '{name}' phải có dạng YYYY-MM-DD, nhận: {text!r}") from exc
+
+
+def parse_run_id(value, name="run_id"):
+    text = str(value or "").strip()
+    if not RUN_ID_RE.match(text):
+        raise PlanError(f"Param '{name}' chứa ký tự không hợp lệ: {text!r}")
+    return text
+
+
+def build_api_plan(params, plan, policy, stamp, run_date):
+    mode = params.get("mode")
+    if mode not in VALID_MODES:
+        raise PlanError("mode bắt buộc là 'incremental' hoặc 'full'")
+    start = parse_date(params.get("start_date"), "start_date")
+    end = parse_date(params.get("end_date"), "end_date")
+    if start and start > (end or date.fromisoformat(run_date)):
+        raise PlanError("start_date phải <= end_date")
+    if mode == "full":
+        if start or end:
+            raise PlanError("Full dùng Daily ID Exports. Chọn incremental để backfill theo ngày.")
+        plan["update_watermark"] = False
+    elif policy == "auto":
+        plan["update_watermark"] = not (start or end)
+    run_id = parse_run_id(params.get("run_id") or f"tmdb_{stamp}")
+    if mode == "full" and params.get("force") and params.get("run_id"):
+        run_id = f"{run_id}_{stamp}"
+    plan.update(
+        mode=mode, start_date=start and start.isoformat(), end_date=end and end.isoformat(),
+        run_date=run_date, force=bool(params.get("force")),
+        run_id=run_id,
+    )
+    return plan
+
+
+def build_parquet_plan(params, plan, policy, stop):
+    if stop == "extract":
+        raise PlanError("Parquet không hỗ trợ stop_after=extract")
+    scope = params.get("scope", "pending_only")
+    if scope not in VALID_RELOAD_SCOPES:
+        raise PlanError("scope không hợp lệ")
+    replace = bool(params.get("replace"))
+    if scope == "pending_only" and replace:
+        raise PlanError("Chọn scope khác pending_only để replace")
+    ids = []
+    start = end = None
+    if scope == "specific_runs":
+        ids = list(dict.fromkeys(parse_run_id(r, "run_ids") for r in params.get("run_ids") or []))
+        if not ids:
+            raise PlanError("Thiếu run_ids")
+    if scope == "date_range":
+        start = parse_date(params.get("from_date"), "from_date")
+        end = parse_date(params.get("to_date"), "to_date")
+        if not (start or end) or (start and end and start > end):
+            raise PlanError("Khoảng ngày quét không hợp lệ")
+    synced = parse_date(params.get("synced_date"), "synced_date") if policy == "yes" else None
+    plan.update(scope=scope, run_ids=ids, replace=replace, dry_run=bool(params.get("dry_run")),
+                from_date=start and start.isoformat(), to_date=end and end.isoformat(),
+                synced_date=synced and synced.isoformat())
+    return plan
+
+
+def build_plan(params, valid_entities, stamp, run_date):
+    source = params.get("source", "api")
+    stop = params.get("stop_after", "gold")
+    policy = params.get("update_watermark", "auto")
+    if source not in ("api", "parquet") or stop not in ("extract", "bronze", "silver", "gold"):
+        raise PlanError("source hoặc stop_after không hợp lệ")
+    if policy not in ("auto", "yes", "no"):
+        raise PlanError("update_watermark phải là auto, yes hoặc no")
+    plan = {
+        "source": source, "stop_after": stop,
+        "entities": parse_entities(params.get("entities", valid_entities), valid_entities),
+        "update_watermark": policy == "yes", "dry_run": False,
+    }
+    if source == "api":
+        return build_api_plan(params, plan, policy, stamp, run_date)
+    return build_parquet_plan(params, plan, policy, stop)
+
+
+def build_bronze_inputs(plan, outputs):
+    items = list(outputs)
+    expected = set(plan["entities"])
+    received = {item["entity"] for item in items}
+    if missing := expected - received:
+        step = "extract_api" if plan["source"] == "api" else "scan_minio"
+        tasks = ", ".join(f"raw_layer.{entity}.{step}" for entity in sorted(missing))
+        raise PlanError(f"Thiếu XCom từ {tasks}. Kiểm tra và chạy lại các task này trước plan_bronze. "
+                        "Mark Success thủ công không tạo kết quả XCom.")
+    if unexpected := received - expected:
+        raise PlanError(f"Nhận kết quả ngoài danh sách entity đã chọn: {sorted(unexpected)}")
+    if plan["source"] == "parquet":
+        found = {rid for item in items for rid in item["matched"]}
+        missing = set(plan["run_ids"]) - found
+        if missing:
+            raise PlanError(f"Không tìm thấy run_id: {sorted(missing)}")
+    if plan["dry_run"] or plan["stop_after"] == "extract":
+        return []
+    return [{"entity": i["entity"], "ids": i["ids"]} for i in items if i["ids"]]
 
 
 def split_csv(values):
@@ -47,6 +159,8 @@ def split_csv(values):
 
 
 def discover_runs(storage, entity, run_ids=None, from_date=None, to_date=None):
+    from src.common.minio_client import build_run_prefix
+
     wanted = set(run_ids or [])
     items = []
     for key, last_modified in storage.list_success_markers(f"{entity}/"):
@@ -82,6 +196,8 @@ def close_connection_safely(conn):
 
 
 def ensure_live_connection(conn, retry_config, logger):
+    from src.common.db_client import get_connection, is_connection_alive
+
     if is_connection_alive(conn):
         return conn
     close_connection_safely(conn)
@@ -102,6 +218,14 @@ def run_load_on_state(
     replace=False,
     update_watermark=True,
 ):
+    from src.common.db_client import (
+        RETRYABLE_DB_ERRORS,
+        compute_backoff_delay,
+        get_connection,
+        parse_retry_config,
+    )
+    from src.tasks import run_load_task
+
     load_cfg = config["load"]
     retry_cfg = load_cfg.get("retry") or {}
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_cfg)
@@ -174,6 +298,8 @@ class SessionState:
     lock_wait_seconds: int = 0
 
     def acquire_lock(self, pipeline_name, entity, logger):
+        from src.common.db_client import try_acquire_entity_lock, wait_for_entity_lock
+
         self.lock_held = try_acquire_entity_lock(self.conn, pipeline_name, entity)
         if not self.lock_held and self.lock_wait_seconds > 0:
             log_event(logger, "WAITING", entity=entity, reason="lock_held", timeout_s=self.lock_wait_seconds)
@@ -199,6 +325,8 @@ class RunContext:
 
 @contextmanager
 def acquire_entity_session_lock(state, ctx, entity, busy_logger, results):
+    from src.common.db_client import release_entity_lock
+
     retry_cfg = ctx.config["load"].get("retry")
     state.conn = ensure_live_connection(state.conn, retry_cfg, ctx.load_logger)
     if not state.acquire_lock(ctx.pipeline_name, entity, busy_logger):
@@ -233,6 +361,8 @@ def execute_full_pipeline(entities, args, config, initialize):
 
 
 def load_one_pending_batch(state, ctx, item, results):
+    from src.common.db_client import is_connection_alive
+
     item_key = f"{item['entity']}:{item['run_id']}"
     try:
         load_res, status = run_load_on_state(
@@ -272,6 +402,9 @@ def load_one_pending_batch(state, ctx, item, results):
 
 
 def execute_batch_loads(state, ctx, entities, planned_ids, results):
+    from src.common.minio_client import build_run_prefix
+    from src.load.state_store import StateStore
+
     for entity in entities:
         with acquire_entity_session_lock(state, ctx, entity, ctx.load_logger, results) as acquired:
             if not acquired:
@@ -304,6 +437,10 @@ def execute_batch_loads(state, ctx, entities, planned_ids, results):
 
 
 def execute_entity_step(state, ctx, entity, results):
+    from src.common.db_client import is_connection_alive
+    from src.load.state_store import StateStore
+    from src.tasks import reset_extract, run_extract_task
+
     load_cfg = ctx.config["load"]
     try:
         with acquire_entity_session_lock(state, ctx, entity, ctx.command_logger, results) as acquired:
@@ -411,6 +548,10 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
 
 def execute(command, entities, args, config, initialize, planned_ids, lock_wait_seconds,
             pipeline_name, full, run_date_utc, run_id):
+    from src.common.db_client import get_connection
+    from src.extract.api_client import TMDBApiClient
+    from src.tasks import build_storage, initialize_database_task
+
     extract_cfg = config["extract"]
     load_cfg = config["load"]
     extract_logger = get_ingestion_logger("extract")
@@ -520,6 +661,12 @@ def execute_step(command, entity=None, *, planned_ids=None, **options):
 
 
 def scan_entity(entity, plan):
+    from src.common.db_client import get_connection
+    from src.common.parquet_io import load_validated_manifest
+    from src.extract.extract_tmdb import parse_utc_date
+    from src.load.state_store import StateStore
+    from src.tasks import build_storage
+
     started = time.monotonic()
     config = load_ingestion_config()
     validate_config(config, require_api=False)

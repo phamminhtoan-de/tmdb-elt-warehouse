@@ -2,7 +2,7 @@ import io
 import json
 import logging
 import os
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import certifi
 from minio import Minio
@@ -12,6 +12,12 @@ from minio.lifecycleconfig import Expiration, LifecycleConfig, Rule
 from urllib3 import PoolManager, Retry, Timeout
 
 from src.logger import get_ingestion_logger, log_event
+
+
+def build_run_prefix(entity, run_id):
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("Thiếu run_id")
+    return f"{entity}/run_id={quote(run_id, safe='')}/"
 
 
 class StorageRetry(Retry):

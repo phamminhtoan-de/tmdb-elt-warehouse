@@ -5,10 +5,8 @@ import json
 import unittest
 from unittest.mock import ANY, patch
 
-from src import cli
-from src.pipeline import runner
-from src.pipeline.ops_plan import PlanError, build_bronze_inputs, build_plan
-from src.pipeline.runner import discover_runs
+from src import cli, runner
+from src.runner import PlanError, build_bronze_inputs, build_plan, discover_runs
 from tests.helpers import FakeMinioStorage
 
 
@@ -141,9 +139,9 @@ class TestCliAndPlan(unittest.TestCase):
             put_success(storage, "movies", rid, datetime(2026, 12, day, tzinfo=timezone.utc))
         with (
             patch.object(runner, "validate_config"),
-            patch.object(runner, "build_storage", return_value=storage),
-            patch.object(runner, "get_connection"),
-            patch.object(runner, "StateStore") as store,
+            patch("src.tasks.build_storage", return_value=storage),
+            patch("src.common.db_client.get_connection"),
+            patch("src.load.state_store.StateStore") as store,
             patch.object(runner, "get_ingestion_logger"),
             patch.object(runner, "log_event") as log,
         ):

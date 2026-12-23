@@ -6,11 +6,8 @@ import time
 import requests
 
 from src.logger import get_ingestion_logger, log_event
-from src.common.connections import compute_backoff_delay
-
-
-class ExtractValidationError(Exception):
-    pass
+from src.common.db_client import compute_backoff_delay
+from src.common.parquet_io import ExtractValidationError
 
 
 def validate_json_object(data, endpoint):

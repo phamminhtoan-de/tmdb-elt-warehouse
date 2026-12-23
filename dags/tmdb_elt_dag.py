@@ -5,7 +5,7 @@ import pendulum
 from airflow.sdk import Param, TaskGroup, Variable, dag, task
 
 from src.config.settings import load_ingestion_config
-from src.pipeline.ops_plan import VALID_MODES, build_bronze_inputs, build_plan
+from src.runner import VALID_MODES, build_bronze_inputs, build_plan
 
 
 PIPELINE_PYTHON = "/opt/venvs/pipeline/bin/python"
@@ -235,7 +235,7 @@ def tmdb_elt_pipeline():
     @task.external_python(python=PIPELINE_PYTHON, execution_timeout=INIT_TIMEOUT, expect_airflow=False)
     def init_infra(plan, log_fields):
         from src.logger import airflow_context
-        from src.pipeline.runner import execute_step
+        from src.runner import execute_step
 
         if not plan["dry_run"]:
             with airflow_context(log_fields, plan):
@@ -250,7 +250,7 @@ def tmdb_elt_pipeline():
                           execution_timeout=INIT_TIMEOUT)
     def prepare_api(entity, plan, log_fields):
         from src.logger import airflow_context
-        from src.pipeline.runner import execute_step
+        from src.runner import execute_step
 
         if plan["force"] and plan["mode"] != "full":
             with airflow_context(log_fields, plan):
@@ -261,7 +261,7 @@ def tmdb_elt_pipeline():
           priority_weight=10, weight_rule="absolute")
     def extract_api(entity, plan, log_fields, ti=None):
         from src.logger import airflow_context
-        from src.pipeline.runner import execute_step
+        from src.runner import execute_step
 
         full = plan["mode"] == "full"
 
@@ -285,7 +285,7 @@ def tmdb_elt_pipeline():
                           execution_timeout=LOAD_TIMEOUT)
     def scan_minio(entity, plan, log_fields):
         from src.logger import airflow_context
-        from src.pipeline.runner import scan_entity
+        from src.runner import scan_entity
 
         with airflow_context(log_fields, plan):
             return scan_entity(entity, plan)
@@ -310,7 +310,7 @@ def tmdb_elt_pipeline():
     def load_bronze(entity, batches, plan, log_fields=None):
         from time import time
         from src.logger import airflow_context
-        from src.pipeline.runner import execute_step
+        from src.runner import execute_step
 
         item = next(batch for batch in batches if batch["entity"] == entity)
         if plan.get("mode") == "full":
