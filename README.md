@@ -136,6 +136,10 @@ tmdb_elt_warehouse/
 
 ### 7.1. Schema `metadata` (3 bảng: `batch_log`, `file_log`, `transform_log`)
 
+Khi nâng cấp từ 4 bảng cũ, hãy sao lưu metadata và đợi các task đang chạy kết thúc. Lần khởi tạo đầu tiên chuyển các bảng gốc và 4 bảng theo dõi batch của Silver sang `metadata_legacy`, rồi nhập dữ liệu vào 3 bảng mới trong cùng một giao dịch PostgreSQL. Nếu có lỗi, PostgreSQL hoàn tác toàn bộ giao dịch. Các lần khởi tạo sau bỏ qua những bảng đã chuyển.
+
+Checkpoint của từng phase nằm trong `batch_log.checkpoint`. Chỉ các mốc có trong `pipeline_watermarks` cũ được đánh dấu `watermark_applied`. File chưa nạp giữ trạng thái `PENDING` hoặc `EXTRACTED`. Dung lượng file cũ chưa biết được ghi là 0. Lịch sử các model dbt chưa có trong 4 bảng Silver sẽ được ghi từ lần build thành công tiếp theo.
+
 **`metadata.batch_log`** (quản lý đợt extract, watermark, checkpoint JSONB và retry)
 
 | Field | Type | Description |
@@ -355,7 +359,7 @@ python -m src.cli logs --run-id a8f1c2
 - Mỗi phiên có mã ngắn `run`. Bộ lọc `--run-id` nhận mã ngắn, `run_id` đầy đủ hoặc `dag_run_id`. Dùng ID đầy đủ để phân biệt các mã ngắn trùng nhau. Với Airflow, `run_id` dùng mã phiên DAG. Khi nạp lại dữ liệu cũ, `batch_id` xác định đợt dữ liệu gốc.
 - Console hiển thị batch đầu tiên, mỗi 10 batch và tiến độ cuối. Tốc độ tính theo số ID thực sự xử lý trong phiên. File JSON Lines ghi từng batch và traceback khi có lỗi. `STOPPED` là dừng có kiểm soát. `FAILED` là lỗi.
 - Với Airflow, `SUMMARY` của từng task ghi thời lượng riêng. Khi các task load thành công, `SUMMARY | bronze` ghi tổng số dòng và thời gian từ lúc bắt đầu task load đầu tiên tới lúc kết thúc task cuối cùng. Log scheduler và dbt vẫn xem trong Airflow.
-- Airflow dùng mã trong image. Sau khi cập nhật source, chạy `docker compose up -d --build airflow` khi cần khởi động lại dịch vụ.
+- Compose gắn trực tiếp `dags/`, `src/` và các model, macro, test, cấu hình dbt vào Airflow ở chế độ chỉ đọc. Áp dụng thay đổi mount lần đầu bằng `docker compose up -d --no-deps airflow`. Khi đổi thư viện Python hoặc package dbt, chạy `docker compose up -d --build airflow`.
 
 ## 10. Quy tắc nghiệp vụ (Business Rules)
 
