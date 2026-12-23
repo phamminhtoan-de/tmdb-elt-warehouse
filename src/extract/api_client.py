@@ -1,10 +1,11 @@
+import logging
 import random
 import threading
 import time
 
 import requests
 
-from src.logger import get_ingestion_logger
+from src.logger import get_ingestion_logger, log_event
 from src.common.retry import compute_backoff_delay
 from src.common.validators import (
     ExtractValidationError,
@@ -119,26 +120,15 @@ class TMDBApiClient:
             return retry_after + (random.uniform(0.0, 0.25) if self.jitter else 0.0)
         return compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
 
+    def log_retry(self, attempt, endpoint, delay, status=None, exc=None):
+        log_event(self.logger, "RETRYING", stage="API", event="retry_scheduled", level=logging.WARNING,
+                  endpoint=endpoint, http_status=status, attempt=attempt + 1, max_retries=self.max_retries,
+                  wait_s=round(delay, 3), error_type=type(exc).__name__ if exc else None,
+                  error_message=str(exc) if exc else None)
+
     def sleep_before_retry(self, attempt, endpoint, status=None, exc=None):
         sleep_sec = compute_backoff_delay(attempt, self.base_delay, self.max_delay, self.jitter)
-        if exc is not None:
-            self.logger.warning(
-                "Lỗi kết nối/timeout tại %s (lần %d/%d), thử lại sau %.2fs: %s",
-                endpoint,
-                attempt + 1,
-                self.max_retries,
-                sleep_sec,
-                exc,
-            )
-        else:
-            self.logger.warning(
-                "HTTP %d tại %s (lần %d/%d), thử lại sau %.2fs",
-                status,
-                endpoint,
-                attempt + 1,
-                self.max_retries,
-                sleep_sec,
-            )
+        self.log_retry(attempt, endpoint, sleep_sec, status, exc)
         time.sleep(sleep_sec)
 
     def handle_retryable_status(self, endpoint, status, attempt, headers):
@@ -149,13 +139,7 @@ class TMDBApiClient:
         if status == 429:
             sleep_sec = self.compute_429_delay(attempt, headers.get("Retry-After"))
             self.rate_limiter.backoff(sleep_sec)
-            self.logger.warning(
-                "HTTP 429 tại %s (lần %d/%d), tạm dừng toàn bộ thread %.2fs",
-                endpoint,
-                attempt + 1,
-                self.max_retries,
-                sleep_sec,
-            )
+            self.log_retry(attempt, endpoint, sleep_sec, status)
             return
         self.sleep_before_retry(attempt, endpoint, status=status)
 
@@ -188,7 +172,8 @@ class TMDBApiClient:
 
             if status == self.soft_delete_status:
                 if allow_404_soft_delete:
-                    self.logger.warning("HTTP 404 tại %s -> đánh dấu soft-delete", endpoint)
+                    log_event(self.logger, "NOT_FOUND", stage="API", level=logging.WARNING,
+                              endpoint=endpoint, http_status=status)
                     return {"not_found": True, "status_code": status, "data": None}
                 raise TMDBApiError(f"Không tìm thấy endpoint (HTTP 404): {endpoint}")
 
@@ -199,6 +184,9 @@ class TMDBApiClient:
             if status != 200:
                 raise TMDBApiError(f"TMDB trả về HTTP {status} không hỗ trợ retry tại {endpoint}")
 
-            return self.parse_json_response(res, endpoint)
+            result = self.parse_json_response(res, endpoint)
+            if attempt:
+                log_event(self.logger, "RECOVERED", stage="API", retries=attempt, endpoint=endpoint)
+            return result
 
         raise TMDBApiError(f"Không thể gọi {endpoint} sau {self.max_retries} lần retry")

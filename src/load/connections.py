@@ -1,3 +1,4 @@
+import logging
 import hashlib
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ from src.config.settings import (
     DB_USER,
     SQL_INIT_PATH,
 )
-from src.logger import get_ingestion_logger
+from src.logger import get_ingestion_logger, log_event
 
 RETRYABLE_DB_ERRORS = (
     psycopg2.OperationalError,
@@ -25,30 +26,31 @@ RETRYABLE_DB_ERRORS = (
 )
 
 
-def run_with_retry(fn, retry_config, logger, error_msg, warn_msg):
+def run_with_retry(fn, retry_config, logger, phase):
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
     for attempt in range(max_retries + 1):
         try:
-            return fn()
+            result = fn()
         except RETRYABLE_DB_ERRORS as exc:
             if attempt >= max_retries:
-                log.error(error_msg, attempt, max_retries, exc)
+                log_event(log, "FAILED", stage="DATABASE", phase=phase, reason="retry_exhausted",
+                          level=logging.ERROR, exc_info=True)
                 raise
             sleep_sec = compute_backoff_delay(attempt, base_delay, max_delay, jitter)
-            log.warning(warn_msg, attempt + 1, max_retries, sleep_sec, exc)
+            log_event(log, "RETRYING", stage="DATABASE", phase=phase, attempt=attempt + 1,
+                      event="retry_scheduled", level=logging.WARNING, max_retries=max_retries,
+                      wait_s=sleep_sec, error_type=type(exc).__name__, error_message=str(exc))
             time.sleep(sleep_sec)
+        else:
+            if attempt:
+                log_event(log, "RECOVERED", stage="DATABASE", phase=phase, retries=attempt)
+            return result
 
 
 def run_with_database_retry(fn, retry_config=None, logger=None):
-    return run_with_retry(
-        fn,
-        retry_config=retry_config,
-        logger=logger,
-        error_msg="Hết số lần retry database (%d/%d): %s",
-        warn_msg="Lỗi kết nối database tạm thời (lần %d/%d), thử lại sau %.2fs: %s",
-    )
+    return run_with_retry(fn, retry_config, logger, phase="connect")
 
 
 def get_connection(retry_config=None, logger=None):
@@ -93,13 +95,7 @@ def run_transaction_with_retry(fn, retry_config=None, logger=None):
                 except Exception:
                     pass
 
-    return run_with_retry(
-        attempt_transaction,
-        retry_config=retry_config,
-        logger=log,
-        error_msg="Hết số lần retry transaction database (%d/%d): %s",
-        warn_msg="Mất kết nối database giữa transaction (lần %d/%d), mở connection mới sau %.2fs: %s",
-    )
+    return run_with_retry(attempt_transaction, retry_config, log, phase="transaction")
 
 
 def validate_identifier(name):

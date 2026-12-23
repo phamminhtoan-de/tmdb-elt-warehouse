@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import gzip
 import json
+import logging
 import math
 import sqlite3
 from time import monotonic
@@ -297,14 +298,9 @@ def fetch_changed_ids(
             end_date=window_end_date,
         )
 
-    ctx.logger.info(
-        "entity=%s | run_id=%s | mode=incremental | status=RUNNING | phase=change_list | "
-        "chunks=%d | unique_ids=%d | batch_size=%d",
-        ctx.entity, ctx.run_id,
-        len(date_chunks),
-        len(sorted_ids),
-        locked_batch_size,
-    )
+    log_event(ctx.logger, "RUNNING", entity=ctx.entity, run_id=ctx.run_id, mode="incremental",
+              phase="change_list", chunks=len(date_chunks), unique_ids=len(sorted_ids),
+              batch_size=locked_batch_size)
     return sorted_ids, locked_batch_size
 
 
@@ -368,6 +364,8 @@ def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
                 end_date=window_end_date,
             )
     except Exception:
+        log_event(ctx.logger, "FAILED", stage="STORAGE", entity=ctx.entity, run_id=ctx.run_id,
+                  batch=1, object=object_key, level=logging.ERROR, exc_info=True)
         mark_extract_batch_failed(ctx.store, ctx.run_id, ctx.entity, 1, object_key)
         raise
 
@@ -431,15 +429,8 @@ def extract_incremental_changes(
         max_chunk_days=TMDB_MAX_CHANGES_WINDOW_DAYS,
     )
 
-    ctx.logger.info(
-        "entity=%s | run_id=%s | mode=%s | status=%s | window=%s..%s | chunks=%d",
-        ctx.entity, ctx.run_id,
-        mode,
-        "RESUMED" if change_list_cp else "STARTED",
-        start_date,
-        end_date,
-        len(date_chunks),
-    )
+    log_event(ctx.logger, "RESUMED" if change_list_cp else "STARTED", entity=ctx.entity,
+              run_id=ctx.run_id, mode=mode, window=f"{start_date}..{end_date}", chunks=len(date_chunks))
 
     changed_ids, locked_batch_size = fetch_changed_ids(
         ctx=ctx,
@@ -567,10 +558,13 @@ def read_full_ids_index(storage, uri, entity):
 
 
 def log_full_progress(logger, started, entity, run_id, status, done=None, total=None, **details):
-    if total:
-        details.update(progress=f"{done}/{total}", percent=f"{100 * done / total:.2f}%")
-    log_event(logger, status, entity=entity, run_id=run_id, mode="full",
-              elapsed_s=f"{monotonic() - started:.2f}", **details)
+    elapsed = monotonic() - started
+    if total and done is not None:
+        details.update(processed=done, total=total, remaining=total - done, percent=round(100 * done / total, 2))
+    if status == "RUNNING":
+        rate = details["processed_in_run"] / elapsed if elapsed > 0 else 0
+        details.update(event="batch_processed", rate_ids_per_s=round(rate, 2))
+    log_event(logger, status, entity=entity, run_id=run_id, mode="full", elapsed_s=round(elapsed, 3), **details)
 
 
 @dataclass(frozen=True)
@@ -602,7 +596,7 @@ class FullSession:
             parquet_path=self.index_uri, start_date=self.day, end_date=self.day,
         )
 
-    def build_result(self, done, **extra):
+    def build_result(self, done, *, processed=0, reason=None, **extra):
         total = self.index["total"]
         data = dict(
             run_id=self.run_id,
@@ -610,13 +604,17 @@ class FullSession:
             window_start_date=self.day.isoformat(),
             window_end_date=self.day.isoformat(),
             remaining_ids_count=total - done,
+            processed_in_run=processed,
             has_remaining_ids=done < total,
             record_count=0,
             soft_deleted_count=0,
             load_ids=self.store.get_pending_full_runs(self.entity, self.index_uri),
         ) | extra
         status = "STOPPED" if done < total else "COMPLETED"
-        self.log(status, done, total, remaining_ids=total - done)
+        last_batch = None
+        if reason in {"stop_requested", "max_duration_minutes"} and processed:
+            last_batch = math.ceil((done - self.start) / self.index["batch_size"])
+        self.log(status, done, total, reason=reason, processed_in_run=processed, batch=last_batch)
         return data
 
 
@@ -641,13 +639,13 @@ def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, s
         start = previous["chunk_index"]
     else:
         if should_stop():
-            log_full_progress(logger, started, entity, run_id, "STOPPED")
+            log_full_progress(logger, started, entity, run_id, "STOPPED", reason="stop_requested")
             return None, {"run_id": run_id, "load_ids": [], "stopped": True}
         page_prefix = prefix
         log_full_progress(logger, started, entity, run_id, "STARTED", phase="index")
         index = freeze_ids(storage, prefix, entity, run_date, cfg, should_stop)
         if index is None:
-            log_full_progress(logger, started, entity, run_id, "STOPPED", phase="index")
+            log_full_progress(logger, started, entity, run_id, "STOPPED", phase="index", reason="stop_requested")
             return None, {"run_id": run_id, "load_ids": [], "stopped": True}
         index_uri = storage.build_uri(prefix + "full_ids.json")
         start = 0
@@ -681,6 +679,8 @@ def fetch_full_batches(
     parts = []
     pos = session.start
     fetched_this_session = 0
+    processed = 0
+    reason = None
     page_number, page = None, None
     resuming = bool(session.current or session.start or existing)
     while pos < total:
@@ -695,14 +695,17 @@ def fetch_full_batches(
             session.log("RESUMED", pos, total)
             resuming = False
         if should_stop():
+            reason = "stop_requested"
             break
         if max_batches is not None and fetched_this_session >= max_batches:
+            reason = "max_batches_per_run"
             break
         if (
             parts
             and max_duration_seconds is not None
             and (monotonic() - session.started) >= max_duration_seconds
         ):
+            reason = "max_duration_minutes"
             break
         if page_number != pos // page_size:
             page_number = pos // page_size
@@ -714,8 +717,10 @@ def fetch_full_batches(
         parts.append(write_detail_part(part_spec, ids, number, key))
         pos += len(ids)
         fetched_this_session += 1
-        session.log("RUNNING", pos, total, batch=number)
-    return pos, parts
+        processed += len(ids)
+        session.log("RUNNING", pos, total, batch=number, processed_in_run=processed, batch_size=len(ids),
+                    first_batch=fetched_this_session == 1, last_batch=pos == total or fetched_this_session == max_batches)
+    return pos, parts, processed, reason
 
 
 def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn, logger,
@@ -734,6 +739,7 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
     if not session.current:
         session.save_checkpoint("IN_PROGRESS", session.start)
 
+    processed, reason = 0, None
     existing = store.get_extract_batches(session.run_id, entity)
     if storage.exists(session.prefix + "_SUCCESS"):
         session.log("RESUMED", phase="manifest")
@@ -763,7 +769,7 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
         max_batches = full_cfg.get("max_batches_per_run")
         max_minutes = full_cfg.get("max_duration_minutes")
         max_duration_seconds = None if max_minutes is None else float(max_minutes) * 60.0
-        pos, parts = fetch_full_batches(
+        pos, parts, processed, reason = fetch_full_batches(
             session,
             existing,
             part_spec,
@@ -772,7 +778,7 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
             max_duration_seconds=max_duration_seconds,
         )
         if not parts:
-            return session.build_result(pos, stopped=True)
+            return session.build_result(pos, stopped=True, reason=reason)
         if existing:
             present = set(storage.list_keys(session.prefix)) if hasattr(storage, "list_keys") else None
             for part in parts:
@@ -789,7 +795,8 @@ def extract_full_ids(entity, run_id, run_date, config, store, storage, fetch_fn,
     )
     session.save_checkpoint("COMPLETED", pos)
     return session.build_result(
-        pos, stopped=pos < total, record_count=count, soft_deleted_count=deleted
+        pos, stopped=pos < total, record_count=count, soft_deleted_count=deleted,
+        processed=processed, reason=reason,
     )
 
 

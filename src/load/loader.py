@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
 import json
+import logging
+from time import monotonic
 
 from psycopg2 import sql
 
@@ -223,27 +225,18 @@ def delete_batch_rows(cur, target_schema, target_table, batch_id):
 def handle_load_failure(
     conn, store, target_schema, target_table, entity, batch_id, log, mark_failed=True
 ):
-    log.exception(
-        "entity=%s | run_id=%s | status=FAILED | target=%s.%s | rollback, giữ nguyên watermark",
-        entity, batch_id, target_schema, target_table,
-    )
+    log_event(log, "FAILED", entity=entity, run_id=batch_id, target=f"{target_schema}.{target_table}",
+              phase="rollback", level=logging.ERROR, exc_info=True)
     try:
         conn.rollback()
     except Exception:
-        log.exception(
-            "Không thể rollback transaction load %s.%s (batch_id=%s)",
-            target_schema,
-            target_table,
-            batch_id,
-        )
+        log_event(log, "FAILED", event="rollback_failed", entity=entity, run_id=batch_id,
+                  reason="rollback_failed", level=logging.ERROR, exc_info=True)
         return
 
     if not mark_failed:
-        log.warning(
-            "Replace %s (batch_id=%s) thất bại, rollback đã khôi phục dữ liệu cũ nên giữ trạng thái SUCCESS",
-            entity,
-            batch_id,
-        )
+        log_event(log, "RESTORED", entity=entity, run_id=batch_id, reason="replace_rolled_back",
+                  level=logging.WARNING)
         return
 
     try:
@@ -251,11 +244,8 @@ def handle_load_failure(
         conn.commit()
     except Exception:
         conn.rollback()
-        log.exception(
-            "Không ghi được trạng thái FAILED cho %s (batch_id=%s)",
-            entity,
-            batch_id,
-        )
+        log_event(log, "FAILED", entity=entity, run_id=batch_id, reason="status_update_failed",
+                  level=logging.ERROR, exc_info=True)
 
 
 def run_load_in_cursor(cur, store, storage, manifest, spec, synced_date, log):
@@ -309,6 +299,7 @@ def load_parquet_to_target(
     allow_zero_records=True,
     replace=False,
 ):
+    started = monotonic()
     log = logger or get_ingestion_logger("load")
     target_schema = load_config["target_schema"]
     metadata_schema = load_config["metadata_schema"]
@@ -347,6 +338,7 @@ def load_parquet_to_target(
         allow_zero_records=allow_zero_records,
         replace=replace,
     )
+    log_event(log, "STARTED", entity=entity, run_id=run_id, mode=mode, target=f"{target_schema}.{target_table}")
     prior_success = False
 
     try:
@@ -371,7 +363,8 @@ def load_parquet_to_target(
         conn.commit()
         log_event(log, "COMPLETED", entity=entity, run_id=run_id, mode=mode,
                   target=f"{target_schema}.{target_table}", batch_id=batch_id,
-                  loaded=eligible_rows_loaded, synced_date=synced_date, watermark_updated=watermark_updated)
+                  rows_loaded=eligible_rows_loaded, duration_s=round(monotonic() - started, 3),
+                  synced_date=synced_date, watermark_updated=watermark_updated)
         return {
             "records_loaded": eligible_rows_loaded,
             "watermark_updated": watermark_updated,

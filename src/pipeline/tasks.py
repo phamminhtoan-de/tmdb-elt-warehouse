@@ -1,3 +1,4 @@
+import logging
 from contextlib import ExitStack
 
 from src.config.settings import (
@@ -140,11 +141,8 @@ def prepare_extract_state(
     resume_cps = store.get_entity_checkpoints(run_id, entity)
     validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
     if force and not full:
-        extract_logger.warning(
-            "entity=%s | run_id=%s | mode=incremental | status=RESETTING | force=True",
-            entity,
-            run_id,
-        )
+        log_event(extract_logger, "RESETTING", entity=entity, run_id=run_id, mode="incremental",
+                  level=logging.WARNING, force=True)
         reset_extract(store, active_storage, entity, run_id)
         return {}
     return resume_cps

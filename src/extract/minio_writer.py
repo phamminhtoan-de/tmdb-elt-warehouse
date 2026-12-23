@@ -1,9 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
+from contextvars import copy_context
+import logging
+from time import monotonic
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
+from src.logger import log_context, log_event
 from src.common.parquet import make_record, convert_records_to_parquet_bytes
 from src.common.validators import ExtractValidationError, validate_parquet_bytes
 
@@ -95,17 +99,14 @@ def fetch_batch_records(
     soft_deleted_in_batch = 0
 
     with (nullcontext(pool) if pool is not None else ThreadPoolExecutor(max_workers=max_concurrency)) as executor:
-        futures = {executor.submit(fetch_fn, item): item for item in batch}
+        futures = {executor.submit(copy_context().run, fetch_fn, item): item for item in batch}
         for future in as_completed(futures):
             rec_id, data, is_deleted = future.result()
             if rec_id is None and data is None:
                 continue
             if is_deleted and not soft_delete_on_404:
-                logger.warning(
-                    "entity=%s | run_id=%s | status=SKIPPED | reason=http_404 | id=%s",
-                    entity, run_id,
-                    rec_id,
-                )
+                log_event(logger, "SKIPPED", entity=entity, run_id=run_id,
+                          level=logging.WARNING, reason="http_404", id=rec_id)
                 continue
             if is_deleted:
                 soft_deleted_in_batch += 1
@@ -146,19 +147,24 @@ def reuse_completed_part(prior, batch_index, object_key, *, storage=None, strict
 
 
 def write_detail_part(spec, batch, batch_index, object_key):
+    stage = "API"
     try:
-        batch_records, soft_deleted_in_batch = fetch_batch_records(
-            batch=batch,
-            fetch_fn=spec.fetch_fn,
-            max_concurrency=spec.max_concurrency,
-            entity=spec.entity,
-            run_id=spec.run_id,
-            soft_delete_on_404=spec.soft_delete_on_404,
-            logger=spec.logger,
-            pool=spec.pool,
-        )
-        row_count = upload_verified_part(spec.storage, object_key, batch_records, spec.compression)
+        with log_context(entity=spec.entity, batch=batch_index, batch_id=spec.run_id):
+            batch_records, soft_deleted_in_batch = fetch_batch_records(
+                batch=batch,
+                fetch_fn=spec.fetch_fn,
+                max_concurrency=spec.max_concurrency,
+                entity=spec.entity,
+                run_id=spec.run_id,
+                soft_delete_on_404=spec.soft_delete_on_404,
+                logger=spec.logger,
+                pool=spec.pool,
+            )
+        stage = "STORAGE"
+        with log_context(entity=spec.entity, batch=batch_index, batch_id=spec.run_id):
+            row_count = upload_verified_part(spec.storage, object_key, batch_records, spec.compression)
 
+        stage = "DATABASE"
         if spec.state_store is not None:
             spec.state_store.upsert_extract_batch_status(
                 run_id=spec.run_id,
@@ -185,6 +191,8 @@ def write_detail_part(spec, batch, batch_index, object_key):
             "soft_deleted_count": soft_deleted_in_batch,
         }
     except Exception:
+        log_event(spec.logger, "FAILED", entity=spec.entity, run_id=spec.run_id, stage=stage,
+                  batch=batch_index, object=object_key, level=logging.ERROR, exc_info=True)
         mark_extract_batch_failed(spec.state_store, spec.run_id, spec.entity, batch_index, object_key)
         raise
 
@@ -233,19 +241,26 @@ def run_batched_fetch_minio(
         existing = state_store.get_extract_batches(run_id, entity)
 
     manifest_parts = []
+    started = monotonic()
+    processed = 0
     for batch_index, object_key, batch in batches:
         reused = reuse_completed_part(
             existing.get(batch_index), batch_index, object_key, storage=storage
         )
         if reused is not None:
-            logger.info(
-                "entity=%s | run_id=%s | mode=incremental | status=REUSED | batch=%d | key=%s",
-                entity, run_id, batch_index,
-                object_key,
-            )
+            log_event(logger, "REUSED", entity=entity, run_id=run_id, mode="incremental",
+                      batch=batch_index, object=object_key)
             manifest_parts.append(reused)
             continue
 
         manifest_parts.append(write_detail_part(spec, batch, batch_index, object_key))
 
+        elapsed = monotonic() - started
+        processed += len(batch)
+        done = min(batch_index * batch_size, len(items))
+        log_event(logger, "RUNNING", event="batch_processed", entity=entity, run_id=run_id, mode="incremental",
+                  batch=batch_index, batch_size=len(batch), processed_in_run=processed, processed=done,
+                  total=len(items), remaining=len(items) - done, percent=round(100 * done / len(items), 2),
+                  elapsed_s=round(elapsed, 3), rate_ids_per_s=round(processed / elapsed, 2) if elapsed else 0,
+                  first_batch=processed == len(batch), last_batch=done == len(items))
     return manifest_parts

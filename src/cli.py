@@ -1,8 +1,13 @@
 import argparse
+from datetime import datetime, timezone
+import json
 import os
 import sys
+from pathlib import Path
+import time
 
 from src.config.settings import LOG_DIR
+from src.logger import INGESTION_LOG_FILENAME, redact, render_event, short_id, show_progress
 from src.pipeline import runner
 from src.pipeline.runner import split_csv
 
@@ -43,18 +48,122 @@ def build_parser():
     run_id_parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     run_id_parser.add_argument(
         "--run-id",
-        help="Run ID (bắt buộc kèm đúng 1 --entity; load: 1 hoặc nhiều mã phân tách dấu phẩy; all: 1 mã).",
+        help="Load và all cần 1 --entity. Với logs, dùng mã phiên đầy đủ hoặc mã ngắn.",
     )
 
     parser = argparse.ArgumentParser(
-        description="TMDB ELT Pipeline CLI (extract / load / all).",
+        description="TMDB ELT Pipeline CLI (extract / load / all / logs).",
         parents=[entity_parser, run_id_parser],
     )
     subparsers = parser.add_subparsers(dest="command", help="Bước cần thực thi (mặc định: all)")
     subparsers.add_parser("all", parents=[entity_parser, run_id_parser], help="Chạy Extract rồi Load vào PostgreSQL.")
     subparsers.add_parser("extract", parents=[entity_parser], help="Chạy Extract từ TMDB API ra Parquet trên MinIO.")
     subparsers.add_parser("load", parents=[entity_parser, run_id_parser], help="Đọc các đợt Parquet từ MinIO vào PostgreSQL (mặc định tự quét batch pending).")
+    logs = subparsers.add_parser("logs", parents=[entity_parser, run_id_parser],
+                                 help="Xem log ingestion của CLI và Airflow theo thời gian.")
+    logs.add_argument("-f", "--follow", action="store_true")
+    logs.add_argument("--tail", type=int, default=30)
+    logs.add_argument("--origin", type=str.upper, choices=("AIRFLOW", "CLI"))
+    logs.add_argument("--level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"))
+    logs.add_argument("--all-batches", action="store_true")
     return parser
+
+
+def legacy_event(line, origin):
+    stamp, level, stage, message = line.split(" | ", 3)
+    when = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+    message = redact(message).partition(r"\n")[0]
+    fields = dict(part.split("=", 1) for part in message.split(" | ") if "=" in part)
+    data = dict(timestamp=when.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                level=level.strip(), stage=stage.upper(), origin=origin, event=message)
+    if "run_id" in fields:
+        data.update(run_id=fields["run_id"], run_short=short_id(fields["run_id"]))
+    if "status" in fields:
+        for key in ("entity", "status", "reason", "phase", "target"):
+            if key in fields:
+                data[key] = fields[key]
+        if "loaded" in fields:
+            data["rows_loaded"] = int(fields["loaded"])
+        if "progress" in fields and "percent" in fields:
+            done, total = fields["progress"].split("/")
+            data.update(processed=int(done), total=int(total), percent=float(fields["percent"].rstrip("%")))
+        if "batch" in fields:
+            data["batch"] = int(fields["batch"])
+            if fields["status"] == "RUNNING":
+                data.update(event="batch_processed", first_batch=data["batch"] == 1)
+    elif fields.get("event") == "SUMMARY":
+        data.update(stage="SUMMARY", command=fields.get("command", stage))
+        for key in ("completed", "failed", "stopped", "skipped", "busy", "partial", "unstarted"):
+            if key in fields:
+                data[key] = int(fields[key])
+        if "elapsed_s" in fields:
+            data["duration_s"] = float(fields["elapsed_s"])
+    return data
+
+
+def read_events(path, position, origin):
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            inode, offset = position
+            if stat.st_ino == inode and offset <= stat.st_size:
+                stream.seek(offset)
+            chunk = stream.read()
+            complete, _, partial = chunk.rpartition(b"\n")
+            position = (stat.st_ino, stream.tell() - len(partial))
+    except (FileNotFoundError, PermissionError):
+        return position, []
+    events = []
+    for line in complete.decode("utf8", errors="replace").splitlines():
+        try:
+            if line.startswith("{"):
+                data = json.loads(line)
+            else:
+                data = legacy_event(line, origin)
+            if isinstance(data, dict) and all(isinstance(data.get(k), str)
+                                              for k in ("timestamp", "level", "stage", "origin", "event")):
+                events.append(data)
+        except ValueError:
+            continue
+    return position, events
+
+
+def view_logs(args):
+    cli_dir = Path(os.getenv("TMDB_LOG_DIR") or LOG_DIR / "cli")
+    paths = {LOG_DIR / INGESTION_LOG_FILENAME: "AIRFLOW", cli_dir / INGESTION_LOG_FILENAME: "CLI"}
+    positions = dict.fromkeys(paths, (None, 0))
+    entities = split_csv(args.entity)
+    initial = True
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    while True:
+        rows = []
+        for path, origin in paths.items():
+            positions[path], events = read_events(path, positions[path], origin)
+            for data in events:
+                if args.origin and data["origin"] != args.origin:
+                    continue
+                if args.level and data["level"] != args.level:
+                    continue
+                if entities and data.get("entity") not in entities:
+                    continue
+                if args.run_id and args.run_id not in (
+                    data.get("run_id"), data.get("run_short"), data.get("dag_run_id"), data.get("batch_id")
+                ):
+                    continue
+                if args.all_batches or show_progress(data):
+                    rows.append(data)
+        rows.sort(key=lambda row: row["timestamp"])
+        if initial:
+            rows = rows[-args.tail:] if args.tail else []
+            initial = False
+        for row in rows:
+            try:
+                print(render_event(row, color=color, merged=True), flush=True)
+            except (KeyError, ValueError, TypeError):
+                continue
+        if not args.follow:
+            return
+        time.sleep(0.5)
 
 
 def main(argv=None):
@@ -62,6 +171,14 @@ def main(argv=None):
     defaults = argparse.Namespace(entity=None, run_id=None, command=None)
     args = parser.parse_args(argv, namespace=defaults)
     command = args.command or "all"
+
+    if command == "logs":
+        if args.tail < 0:
+            parser.error("--tail phải >= 0.")
+        try:
+            return view_logs(args)
+        except KeyboardInterrupt:
+            return
 
     config = runner.load_ingestion_config()
     entities = parse_entities(args.entity, config)
@@ -96,5 +213,9 @@ def main(argv=None):
 
 if __name__ == "__main__":
     os.environ.setdefault("TMDB_LOG_DIR", str(LOG_DIR / "cli"))
-    run_results = main()
+    try:
+        run_results = main()
+    except Exception as exc:
+        message = redact(str(exc)).partition("\n")[0]
+        sys.exit(f"{type(exc).__name__} | {message}")
     sys.exit(get_cli_exit_code(run_results))

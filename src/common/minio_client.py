@@ -1,10 +1,38 @@
 import io
 import json
+import logging
+import os
+from urllib.parse import unquote, urlsplit
 
+import certifi
 from minio import Minio
 from minio.commonconfig import ENABLED, Filter
 from minio.error import S3Error
 from minio.lifecycleconfig import Expiration, LifecycleConfig, Rule
+from urllib3 import PoolManager, Retry, Timeout
+
+from src.logger import get_ingestion_logger, log_event
+
+
+class StorageRetry(Retry):
+    def sleep(self, response=None):
+        last = self.history[-1]
+        header = self.get_retry_after(response) if response and self.respect_retry_after_header else None
+        log_event(get_ingestion_logger("storage"), "RETRYING", event="retry_scheduled", service="minio",
+                  level=logging.WARNING, attempt=len(self.history), max_retries=len(self.history) + self.total,
+                  wait_s=header or self.get_backoff_time(), http_status=last.status,
+                  error_type=type(last.error).__name__ if last.error else None,
+                  object=unquote(urlsplit(last.url or "").path))
+        super().sleep(response)
+
+
+class StorageHttpClient(PoolManager):
+    def urlopen(self, method, url, **kwargs):
+        response = super().urlopen(method, url, **kwargs)
+        if response.retries and response.retries.history and response.status < 400:
+            log_event(get_ingestion_logger("storage"), "RECOVERED", service="minio",
+                      retries=len(response.retries.history), object=unquote(urlsplit(url).path))
+        return response
 
 
 def is_s3_uri(value):
@@ -57,6 +85,11 @@ class MinioStorage:
                 access_key=access_key,
                 secret_key=secret_key,
                 secure=bool(secure),
+                http_client=StorageHttpClient(
+                    timeout=Timeout(connect=300, read=300), maxsize=10, cert_reqs="CERT_REQUIRED",
+                    ca_certs=os.getenv("SSL_CERT_FILE") or certifi.where(),
+                    retries=StorageRetry(total=5, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504]),
+                ),
             )
 
     def build_uri(self, key_or_prefix):

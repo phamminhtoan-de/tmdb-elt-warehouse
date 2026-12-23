@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 import re
 from typing import Any, Callable
 import time
@@ -26,7 +27,7 @@ from src.load.connections import (
     try_acquire_entity_lock,
     wait_for_entity_lock,
 )
-from src.logger import get_ingestion_logger, log_event
+from src.logger import current_context, get_ingestion_logger, log_context, log_event, redact
 from src.load.state_store import StateStore
 from src.pipeline.tasks import build_storage, initialize_database_task, reset_extract, run_extract_task, run_load_task
 from src.extract.extractor import parse_utc_date
@@ -125,11 +126,8 @@ def run_load_on_state(
         try:
             if not state.lock_held:
                 if not state.acquire_lock(pipeline_name, entity, load_logger):
-                    load_logger.warning(
-                        "entity=%s | run_id=%s | status=BUSY | reason=lock_not_reacquired",
-                        entity,
-                        run_id,
-                    )
+                    log_event(load_logger, "BUSY", entity=entity, run_id=run_id,
+                              level=logging.WARNING, reason="lock_not_reacquired")
                     return None, "BUSY"
             if resolve_parquet_from_checkpoint or not current_parquet:
                 current_parquet = resolve_load_parquet_path(
@@ -149,29 +147,23 @@ def run_load_on_state(
                 replace=replace,
                 update_watermark=update_watermark,
             )
+            if attempt:
+                log_event(load_logger, "RECOVERED", entity=entity, run_id=run_id,
+                          stage="DATABASE", retries=attempt)
             return load_res, "SUCCESS"
         except RETRYABLE_DB_ERRORS as exc:
             close_connection_safely(state.conn)
             state.conn = None
             state.lock_held = False
             if attempt >= max_retries:
-                load_logger.error(
-                    "entity=%s | run_id=%s | status=FAILED | reason=retry_exhausted | error=%s",
-                    entity,
-                    run_id,
-                    exc,
-                )
+                log_event(load_logger, "FAILED", entity=entity, run_id=run_id, stage="DATABASE",
+                          level=logging.ERROR, reason="retry_exhausted", exc_info=True)
                 raise
             sleep_sec = compute_backoff_delay(attempt, base_delay, max_delay, jitter)
-            load_logger.warning(
-                "entity=%s | run_id=%s | status=RETRYING | attempt=%d/%d | delay_s=%.2f | error=%s",
-                entity,
-                run_id,
-                attempt + 1,
-                max_retries,
-                sleep_sec,
-                exc,
-            )
+            log_event(load_logger, "RETRYING", entity=entity, run_id=run_id, stage="DATABASE",
+                      level=logging.WARNING, event="retry_scheduled", attempt=attempt + 1,
+                      max_retries=max_retries, wait_s=sleep_sec,
+                      error_message=str(exc), error_type=type(exc).__name__)
             time.sleep(sleep_sec)
             state.conn = get_connection(retry_config=retry_cfg, logger=load_logger)
         except BaseException:
@@ -237,8 +229,7 @@ class SessionState:
     def acquire_lock(self, pipeline_name, entity, logger):
         self.lock_held = try_acquire_entity_lock(self.conn, pipeline_name, entity)
         if not self.lock_held and self.lock_wait_seconds > 0:
-            logger.info("entity=%s | status=WAITING | reason=lock_held | timeout_s=%d",
-                        entity, self.lock_wait_seconds)
+            log_event(logger, "WAITING", entity=entity, reason="lock_held", timeout_s=self.lock_wait_seconds)
             self.lock_held = wait_for_entity_lock(self.conn, pipeline_name, entity, self.lock_wait_seconds)
         return self.lock_held
 
@@ -266,11 +257,8 @@ def acquire_entity_session_lock(state, ctx, entity, busy_logger, results):
     state.conn = ensure_live_connection(state.conn, retry_cfg, ctx.load_logger)
     if not state.acquire_lock(ctx.pipeline_name, entity, busy_logger):
         results[entity] = {"status": "BUSY", "entity": entity, "run_id": ctx.run_id}
-        busy_logger.warning(
-            "entity=%s | run_id=%s | status=BUSY | reason=lock_held",
-            entity,
-            ctx.run_id,
-        )
+        log_event(busy_logger, "BUSY", entity=entity, run_id=ctx.run_id,
+                  level=logging.WARNING, reason="lock_held")
         yield False
         return
     try:
@@ -316,11 +304,8 @@ def load_one_pending_batch(state, ctx, item, results):
         )
     except Exception as exc:
         results[item_key] = {"status": "FAILED", "error": str(exc)}
-        ctx.load_logger.exception(
-            "entity=%s | run_id=%s | status=FAILED | phase=load_pending",
-            item["entity"],
-            item["run_id"],
-        )
+        log_event(ctx.load_logger, "FAILED", entity=item["entity"], run_id=item["run_id"],
+                  level=logging.ERROR, exc_info=True, phase="load_pending")
         if not is_connection_alive(state.conn):
             state.lock_held = False
             return True
@@ -332,11 +317,8 @@ def load_one_pending_batch(state, ctx, item, results):
             "entity": item["entity"],
             "run_id": item["run_id"],
         }
-        ctx.load_logger.warning(
-            "entity=%s | run_id=%s | status=BUSY | reason=lost_lock",
-            item["entity"],
-            item["run_id"],
-        )
+        log_event(ctx.load_logger, "BUSY", entity=item["entity"], run_id=item["run_id"],
+                  level=logging.WARNING, reason="lost_lock")
         return True
 
     results[item_key] = {"status": "SUCCESS", "load": load_res}
@@ -365,16 +347,14 @@ def execute_batch_loads(state, ctx, entities, planned_ids, results):
                 pending_items = [item for item in discovered if item["run_id"] not in done]
                 source_label = "minio_pending"
             if not pending_items:
-                ctx.load_logger.info("entity=%s | status=SKIPPED | reason=no_pending_batches", entity)
+                log_event(ctx.load_logger, "SKIPPED", entity=entity, reason="no_pending_batches")
                 continue
 
-            ctx.load_logger.info(
-                "entity=%s | status=PLANNED | source=%s | batches=%d",
-                entity, source_label, len(pending_items),
-            )
+            log_event(ctx.load_logger, "PLANNED", entity=entity, source=source_label, batches=len(pending_items))
             for item in pending_items:
-                if load_one_pending_batch(state, ctx, item, results):
-                    break
+                with log_context(entity=entity, batch_id=item["run_id"]):
+                    if load_one_pending_batch(state, ctx, item, results):
+                        break
 
 
 def execute_entity_step(state, ctx, entity, results):
@@ -439,12 +419,8 @@ def execute_entity_step(state, ctx, entity, results):
                 results[entity]["extract"] = ext_res
     except Exception as exc:
         results[entity] = {"status": "FAILED", "error": str(exc)}
-        ctx.command_logger.exception(
-            "entity=%s | run_id=%s | mode=%s | status=FAILED | command=%s",
-            entity, ctx.run_id,
-            ctx.mode if ctx.command in {"all", "extract"} else ctx.command,
-            ctx.command,
-        )
+        log_event(ctx.command_logger, "FAILED", entity=entity, run_id=ctx.run_id, command=ctx.command,
+                  level=logging.ERROR, exc_info=True)
         return bool(ctx.full)
     return False
 
@@ -453,25 +429,51 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
     if command not in {"init", "reset", "extract", "load", "all"}:
         raise ValueError(f"Unknown operation: {command}")
     config = config or load_ingestion_config()
-    validate_config(config, require_api=command in {"extract", "all"})
     mode = args.mode or config["extract"]["default_mode"]
     full = command in {"extract", "all"} and mode == "full"
-    if full and command == "all":
-        return execute_full_pipeline(entities, args, config, initialize)
-
     pipeline_name = (config.get("pipeline") or {}).get("name") or "tmdb_elt_pipeline"
-    extract_cfg = config["extract"]
-    load_cfg = config["load"]
-
     now_utc = datetime.now(timezone.utc)
     run_date_utc = args.run_date or now_utc.strftime("%Y-%m-%d")
     run_id = args.run_id or now_utc.strftime("run_%Y-%m-%dT%H%M%S%fZ" if full else "run_%Y-%m-%dT%H%M%SZ")
+    parent = current_context()
+    nested = parent.get("command") == "all"
+    if nested and command == "extract":
+        run_id = parent["run_id"]
+    standalone = not nested and not parent.get("dag_run_id")
+    execution_id = parent.get("run_id") or run_id
+    with log_context(pipeline=pipeline_name, run_id=execution_id, command=command,
+                     entity=entities[0] if len(entities) == 1 else None,
+                     mode=mode if command in {"extract", "all"} else None):
+        logger = get_ingestion_logger("pipeline")
+        started = time.monotonic()
+        if standalone:
+            log_event(logger, "STARTED", event="pipeline_started")
+        try:
+            if not nested:
+                log_event(logger, "CONFIGURED", stage="CONFIG", entities=",".join(entities))
+                validate_config(config, require_api=command in {"extract", "all"})
+            if full and command == "all":
+                results = execute_full_pipeline(entities, args, config, initialize)
+            else:
+                results = execute(command, entities, args, config, initialize, planned_ids, lock_wait_seconds,
+                                  pipeline_name, mode, full, run_date_utc, run_id)
+        except Exception:
+            log_event(logger, "FAILED", stage=command.upper(), level=logging.ERROR, exc_info=True)
+            log_summary(logger, command, {"pipeline": {"status": "FAILED"}}, started, end=standalone)
+            raise
+        expected = None if command == "load" else len(entities)
+        summary = {"init": {"status": "SUCCESS"}} if command == "init" else results
+        log_summary(logger, command, summary, started, expected, end=standalone)
+        return results
 
+
+def execute(command, entities, args, config, initialize, planned_ids, lock_wait_seconds,
+            pipeline_name, mode, full, run_date_utc, run_id):
+    extract_cfg = config["extract"]
+    load_cfg = config["load"]
     extract_logger = get_ingestion_logger("extract")
     load_logger = get_ingestion_logger("load")
     command_logger = load_logger if command == "load" else extract_logger
-    started = time.monotonic()
-
     state = SessionState(lock_wait_seconds=lock_wait_seconds)
     api_client = None
     results = {}
@@ -483,12 +485,8 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
         if command == "init" or initialize:
             init_info = initialize_database_task(conn=state.conn, config_override=config, storage=storage)
         if command == "init":
-            load_logger.info(
-                "command=init | status=COMPLETED | target_schema=%s | metadata_schema=%s | bucket=%s",
-                init_info["target_schema"],
-                init_info["metadata_schema"],
-                init_info["bucket"],
-            )
+            log_event(load_logger, "COMPLETED", stage="INIT", target_schema=init_info["target_schema"],
+                      metadata_schema=init_info["metadata_schema"], bucket=init_info["bucket"])
             return init_info
 
         if command in {"extract", "all"}:
@@ -515,24 +513,17 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
             load_logger=load_logger,
         )
 
-        if not full:
-            command_logger.info(
-                "command=%s | run_id=%s | entities=%s | status=STARTED",
-                command, run_id, ",".join(entities),
-            )
-
         if command == "load" and (planned_ids is not None or not args.run_id):
             execute_batch_loads(state, ctx, entities, planned_ids, results)
-            log_summary(load_logger, command, run_id, results, started)
             return results
 
         for entity in entities:
             if full and results and args.should_stop and args.should_stop():
                 break
-            if execute_entity_step(state, ctx, entity, results):
-                break
+            with log_context(entity=entity):
+                if execute_entity_step(state, ctx, entity, results):
+                    break
 
-        log_summary(command_logger, command, run_id, results, started, len(entities))
         return results
     finally:
         if api_client is not None:
@@ -540,7 +531,7 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
         close_connection_safely(state.conn)
 
 
-def log_summary(logger, command, run_id, results, started, expected=None):
+def log_summary(logger, command, results, started, expected=None, *, end=True):
     counts = Counter()
     for result in results.values():
         extract = result.get("extract") or {}
@@ -555,18 +546,25 @@ def log_summary(logger, command, run_id, results, started, expected=None):
             else:
                 status = "COMPLETED"
         counts[status] += 1
-    if len(results) == 1:
-        result = next(iter(results.values()))
-        batch = result.get("extract") or result.get("load") or result
-        run_id = batch.get("run_id", run_id)
-    entities = ",".join(dict.fromkeys(key.split(":", 1)[0] for key in results))
-    logger.info(
-        "command=%s | entities=%s | run_id=%s | event=SUMMARY | completed=%d | stopped=%d | "
-        "partial=%d | skipped=%d | busy=%d | failed=%d | dry_run=%d | unstarted=%d | elapsed_s=%.2f",
-        command, entities, run_id, counts["COMPLETED"], counts["STOPPED"],
-        counts["PARTIAL"], counts["SKIPPED"], counts["BUSY"], counts["FAILED"],
-        counts["DRY_RUN"], (expected or len(results)) - len(results), time.monotonic() - started,
-    )
+    duration_s = round(time.monotonic() - started, 3)
+    unstarted = max(0, (expected or 0) - len(results))
+    status = next((s for s in ("FAILED", "BUSY", "STOPPED", "PARTIAL") if counts[s]), "SUCCESS")
+    if status == "SUCCESS" and unstarted:
+        status = "STOPPED"
+    level = {"FAILED": logging.ERROR, "BUSY": logging.WARNING}.get(status, logging.INFO)
+    details = {key.lower(): counts[key] for key in ("COMPLETED", "STOPPED", "PARTIAL", "SKIPPED", "BUSY", "FAILED")}
+    details.update(command=command, unstarted=unstarted, duration_s=duration_s,
+                   entities=list(dict.fromkeys(key.split(":", 1)[0] for key in results)))
+    if command in {"load", "all"}:
+        loads = [item for result in results.values() for item in [result, *result.get("loads", {}).values()]]
+        details["rows_loaded"] = sum(item.get("load", {}).get("records_loaded", 0) for item in loads)
+    extracts = [item["extract"] for item in results.values() if "extract" in item]
+    if any("processed_in_run" in ext for ext in extracts):
+        details["processed_in_run"] = sum(ext.get("processed_in_run", 0) for ext in extracts)
+        details["remaining"] = sum(ext.get("remaining_ids_count", 0) for ext in extracts)
+    log_event(logger, status, stage="SUMMARY", event="summary", level=level, **details)
+    if end:
+        log_event(logger, status, stage="PIPELINE", event="pipeline_ended", level=level, duration_s=duration_s)
 
 
 def execute_step(command, entity=None, *, planned_ids=None, **options):
@@ -576,11 +574,12 @@ def execute_step(command, entity=None, *, planned_ids=None, **options):
         return
     failures = {k: v for k, v in result.items() if v["status"] != "SUCCESS"}
     if failures:
-        raise RuntimeError(f"{command} failed: {failures}")
+        raise RuntimeError(f"{command} failed: {redact(failures)}")
     return result
 
 
 def scan_entity(entity, plan):
+    started = time.monotonic()
     config = load_ingestion_config()
     validate_config(config, require_api=False)
     storage = build_storage(config)
@@ -606,7 +605,8 @@ def scan_entity(entity, plan):
             log_event(log, "PLANNED", entity=entity, run_id=rid, mode=manifest.get("mode", "incremental"),
                       rows=manifest["total_records"], replace=plan["replace"])
             ids.append(rid)
-        log.info("entity=%s | event=SUMMARY | matched=%d | planned=%d", entity, len(matched), len(ids))
+        log_event(log, "COMPLETED", stage="SUMMARY", command="scan", entity=entity, event="summary",
+                  matched=len(matched), planned=len(ids), duration_s=round(time.monotonic() - started, 3))
         return {"entity": entity, "matched": matched if plan["run_ids"] else [], "ids": ids}
     finally:
         close_connection_safely(conn)

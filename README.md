@@ -334,6 +334,24 @@ docker compose up -d --build
 | `python -m src.cli load --entity <e> --run-id <id1,id2>` | Nạp đúng các `run_id` chỉ định |
 | `python -m src.cli all [--entity <e>] [--run-id <id>]` | Chạy nối tiếp extract và load |
 
+### Xem chung log ingestion của Airflow và CLI
+
+Chạy từ thư mục gốc dự án. Lệnh `logs` chỉ đọc hai file log hiện tại, không chạy pipeline. Dùng `Ctrl+C` để ngừng theo dõi.
+
+```bash
+python -m src.cli logs -f
+python -m src.cli logs --tail 100 --origin airflow
+python -m src.cli logs --entity people --all-batches
+python -m src.cli logs --level ERROR
+python -m src.cli logs --run-id a8f1c2
+```
+
+- Terminal hiển thị giờ Việt Nam (UTC+7). Mặc định, lệnh hiển thị 30 sự kiện gần nhất sau khi lọc. Dùng `--tail 0 -f` để chỉ xem các sự kiện mới. Đặt biến môi trường `NO_COLOR` để tắt màu.
+- Mỗi phiên có mã ngắn `run`. Bộ lọc `--run-id` nhận mã ngắn, `run_id` đầy đủ hoặc `dag_run_id`. Dùng ID đầy đủ để phân biệt các mã ngắn trùng nhau. Với Airflow, `run_id` dùng mã phiên DAG. Khi nạp lại dữ liệu cũ, `batch_id` xác định đợt dữ liệu gốc.
+- Console hiển thị batch đầu tiên, mỗi 10 batch và tiến độ cuối. Tốc độ tính theo số ID thực sự xử lý trong phiên. File JSON Lines ghi từng batch và traceback khi có lỗi. `STOPPED` là dừng có kiểm soát. `FAILED` là lỗi.
+- Với Airflow, `SUMMARY` của từng task ghi thời lượng riêng. Khi các task load thành công, `SUMMARY | bronze` ghi tổng số dòng và thời gian từ lúc bắt đầu task load đầu tiên tới lúc kết thúc task cuối cùng. Log scheduler và dbt vẫn xem trong Airflow.
+- Airflow dùng mã trong image. Sau khi cập nhật source, chạy `docker compose up -d --build airflow` khi cần khởi động lại dịch vụ.
+
 ## 10. Quy tắc nghiệp vụ (Business Rules)
 
 - **Chốt đợt bằng `_SUCCESS`:** `load` và `scan_minio` chỉ nhận các thư mục trên MinIO đã có manifest `_SUCCESS`; dữ liệu đang ghi dở không được nạp.
@@ -350,7 +368,7 @@ docker compose up -d --build
 
 - **Đặt tên model dbt theo tầng:** `stg_*` (staging), `int_*` (intermediate), `dim_*` / `fct_*` / `bridge_*` (gold core), `mart_*_analytics` (gold analytics).
 - **Tổ chức mã nguồn:** Tách rõ trách nhiệm theo package trong `src/`: `config/`, `common/`, `extract/`, `load/`, `pipeline/`, `sql/`.
-- **Logging và retry:** Ghi log có cấu trúc `key=value` theo UTC vào `logs/ingestion.log` (Airflow) và `logs/cli/ingestion.log` (CLI). Retry có backoff cho cả HTTP request (429/5xx) và lỗi kết nối PostgreSQL tạm thời.
+- **Logging và retry:** Ghi mỗi sự kiện thành một dòng JSON theo UTC vào `logs/ingestion.log` (Airflow) và `logs/cli/ingestion.log` (CLI). File xoay vòng ở 5 MiB, giữ 5 bản sao. Lần ghi đầu tiên sau nâng cấp chuyển log văn bản cũ sang bản sao .1 theo quy tắc xoay vòng. Retry có backoff cho HTTP, MinIO và PostgreSQL.
 - **Git commit:** Theo định dạng Conventional Commits nhỏ gọn theo từng tác vụ (`feat(scope):`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
 - **Kiểm thử:** Viết test bằng thư viện chuẩn `unittest` trong `tests/` và khai báo `data_tests` (`not_null`, `unique`, `relationships`, `unique_combination_of_columns`) trong các file `*.yml` của dbt.
 

@@ -22,6 +22,26 @@ def dbt_model_task(model_name, indirect_selection="cautious"):
 
 STOP_KEY = "tmdb_extract_stop"
 
+TASK_LOG_FIELDS = {
+    "dag_id": "{{ ti.dag_id }}", "dag_run_id": "{{ ti.run_id }}",
+    "task_id": "{{ ti.task_id }}", "try_number": "{{ ti.try_number }}",
+}
+
+
+def log_dag_end(context):
+    import logging
+    from datetime import datetime, timezone
+    from src.logger import airflow_context, get_ingestion_logger, log_event
+
+    run = context["dag_run"]
+    success = run.state == "success"
+    finish = run.end_date or datetime.now(timezone.utc)
+    elapsed = (finish - run.start_date).total_seconds()
+    with airflow_context({"dag_id": run.dag_id, "dag_run_id": run.run_id}):
+        log_event(get_ingestion_logger("pipeline"), "SUCCESS" if success else "FAILED",
+                  event="pipeline_ended", level=logging.INFO if success else logging.ERROR,
+                  duration_s=round(elapsed, 3))
+
 
 def stop_requested():
     return str(Variable.get(STOP_KEY, default="false")).strip().lower() == "true"
@@ -128,6 +148,8 @@ def optional_date(description):
     start_date=pendulum.datetime(2026, 12, 1, tz="UTC"),
     catchup=False,
     max_active_runs=2,
+    on_success_callback=log_dag_end,
+    on_failure_callback=log_dag_end,
     is_paused_upon_creation=True,
     default_args={
         "owner": "tmdb-elt",
@@ -163,6 +185,11 @@ def tmdb_elt_pipeline():
     @task(max_active_tis_per_dag=1)
     def execution_plan(params=None, dag_run=None, ti=None):
         from airflow.exceptions import AirflowFailException
+        from src.logger import airflow_context, get_ingestion_logger, log_event
+
+        with airflow_context({"dag_id": ti.dag_id, "dag_run_id": ti.run_id,
+                              "task_id": ti.task_id, "try_number": ti.try_number}):
+            log_event(get_ingestion_logger("pipeline"), "STARTED", event="pipeline_started")
 
         if dag_run.run_type != "scheduled" and ti.get_dr_count(dag_id=ti.dag_id, states=["running"]) > 1:
             raise AirflowFailException("Đã có một phiên đang chạy. Hãy chờ trước khi trigger thủ công.")
@@ -174,11 +201,13 @@ def tmdb_elt_pipeline():
         return plan
 
     @task.external_python(python=PIPELINE_PYTHON, execution_timeout=INIT_TIMEOUT, expect_airflow=False)
-    def init_infra(plan):
+    def init_infra(plan, log_fields):
+        from src.logger import airflow_context
         from src.pipeline.runner import execute_step
 
         if not plan["dry_run"]:
-            execute_step("init")
+            with airflow_context(log_fields, plan):
+                execute_step("init")
 
     @task.branch
     def choose_source(plan):
@@ -187,16 +216,19 @@ def tmdb_elt_pipeline():
 
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=INIT_TIMEOUT)
-    def prepare_api(entity, plan):
+    def prepare_api(entity, plan, log_fields):
+        from src.logger import airflow_context
         from src.pipeline.runner import execute_step
 
         if plan["force"] and plan["mode"] != "full":
-            execute_step("reset", entity, run_id=plan["run_id"])
+            with airflow_context(log_fields, plan):
+                execute_step("reset", entity, run_id=plan["run_id"])
         return entity
 
     @task(pool=INGESTION_POOL, execution_timeout=None,
           priority_weight=10, weight_rule="absolute")
-    def extract_api(entity, plan, ti=None):
+    def extract_api(entity, plan, log_fields, ti=None):
+        from src.logger import airflow_context
         from src.pipeline.runner import execute_step
 
         full = plan["mode"] == "full"
@@ -206,11 +238,12 @@ def tmdb_elt_pipeline():
                 dag_id=ti.dag_id, run_ids=[ti.run_id], states=["failed", "upstream_failed"],
             ))
 
-        result = execute_step(
-            "extract", entity, run_id=plan["run_id"], run_date=plan["run_date"],
-            mode=plan["mode"], start_date=plan["start_date"], end_date=plan["end_date"],
-            force=full and plan["force"], should_stop=should_stop if full else None,
-        )
+        with airflow_context(log_fields, plan):
+            result = execute_step(
+                "extract", entity, run_id=plan["run_id"], run_date=plan["run_date"],
+                mode=plan["mode"], start_date=plan["start_date"], end_date=plan["end_date"],
+                force=full and plan["force"], should_stop=should_stop if full else None,
+            )
         data = result[entity]["extract"]
         return {
             "entity": entity, "ids": data.get("load_ids", [data["run_id"]]),
@@ -218,10 +251,12 @@ def tmdb_elt_pipeline():
 
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=LOAD_TIMEOUT)
-    def scan_minio(entity, plan):
+    def scan_minio(entity, plan, log_fields):
+        from src.logger import airflow_context
         from src.pipeline.runner import scan_entity
 
-        return scan_entity(entity, plan)
+        with airflow_context(log_fields, plan):
+            return scan_entity(entity, plan)
 
     @task(trigger_rule="all_done")
     def clear_stop(plan):
@@ -240,7 +275,9 @@ def tmdb_elt_pipeline():
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=timedelta(hours=12), priority_weight=20, weight_rule="absolute",
                           max_active_tis_per_dag=1)
-    def load_bronze(entity, batches, plan):
+    def load_bronze(entity, batches, plan, log_fields=None):
+        from time import time
+        from src.logger import airflow_context
         from src.pipeline.runner import execute_step
 
         item = next(batch for batch in batches if batch["entity"] == entity)
@@ -252,12 +289,28 @@ def tmdb_elt_pipeline():
         else:
             options = {"planned_ids": item["ids"], "replace": plan["replace"],
                        "synced_date": plan["synced_date"], "no_watermark": not plan["update_watermark"]}
-        result = execute_step("load", entity, **options)
-        return any(not entry["load"]["skipped"] for entry in result.values())
+        started = time()
+        with airflow_context(log_fields, plan):
+            result = execute_step("load", entity, **options)
+        return {
+            "loaded": any(not entry["load"]["skipped"] for entry in result.values()),
+            "rows": sum(entry["load"].get("records_loaded", 0) for entry in result.values()),
+            "start": started, "finish": time(),
+        }
 
     @task.short_circuit(trigger_rule="none_failed_min_one_success")
-    def run_silver(plan, loaded):
-        return plan["stop_after"] in ("silver", "gold") and any(loaded)
+    def run_silver(plan, loaded, log_fields):
+        from src.logger import airflow_context, get_ingestion_logger, log_event
+
+        tables = [table for table in loaded if table]
+        completed = sum(table["loaded"] for table in tables)
+        if tables:
+            elapsed = max(t["finish"] for t in tables) - min(t["start"] for t in tables)
+            with airflow_context(log_fields, plan):
+                log_event(get_ingestion_logger("summary"), "SUCCESS", event="summary", command="bronze",
+                          completed=completed, skipped=len(tables) - completed, failed=0,
+                          rows_loaded=sum(t["rows"] for t in tables), duration_s=round(elapsed, 3))
+        return plan["stop_after"] in ("silver", "gold") and completed > 0
 
     @task.short_circuit
     def run_gold(plan):
@@ -266,14 +319,14 @@ def tmdb_elt_pipeline():
     plan = execution_plan()
     with TaskGroup(group_id="raw_layer", tooltip="Extract từ API hoặc quét Parquet trên MinIO"):
         branch = choose_source(plan)
-        init_infra(plan) >> branch
+        init_infra(plan, TASK_LOG_FIELDS) >> branch
         extracted, scanned = [], []
         for entity in ENTITIES:
             with TaskGroup(group_id=entity):
-                prepared = prepare_api(entity, plan)
-                scan = scan_minio(entity, plan)
+                prepared = prepare_api(entity, plan, TASK_LOG_FIELDS)
+                scan = scan_minio(entity, plan, TASK_LOG_FIELDS)
                 branch >> [prepared, scan]
-                extracted.append(extract_api(prepared, plan))
+                extracted.append(extract_api(prepared, plan, TASK_LOG_FIELDS))
                 scanned.append(scan)
 
     with TaskGroup(group_id="bronze_layer", tooltip="Nạp các batch đã chọn vào PostgreSQL"):
@@ -283,14 +336,14 @@ def tmdb_elt_pipeline():
         loaded = []
         with TaskGroup(group_id="load_tables", tooltip="Nạp từng bảng vào PostgreSQL Bronze"):
             for entity in ENTITIES:
-                load = load_bronze.override(task_id=entity)(entity, batches, plan)
+                load = load_bronze.override(task_id=entity)(entity, batches, plan, TASK_LOG_FIELDS)
                 tables >> load
                 loaded.append(load)
 
     silver_layer = build_silver_layer()
     gold_layer = build_gold_layer()
 
-    run_silver(plan, loaded) >> silver_layer >> run_gold(plan) >> gold_layer
+    run_silver(plan, loaded, TASK_LOG_FIELDS) >> silver_layer >> run_gold(plan) >> gold_layer
 
 
 tmdb_elt_pipeline()
