@@ -9,7 +9,7 @@ pipeline:
 extract:
   default_mode: full
   full:
-    max_batches_per_run: 100
+    max_batches_per_run: null
     max_duration_minutes: null
   storage:
     bucket: tmdb-raw
@@ -17,8 +17,8 @@ extract:
     retention_days: null
   api:
     timeout_seconds: 15
-    max_concurrency: 5
-    requests_per_second: 5
+    max_concurrency: 20
+    requests_per_second: 30
     retry:
       max_retries: 5
       base_delay_seconds: 1.0

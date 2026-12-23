@@ -1,8 +1,11 @@
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 import time
 
@@ -166,6 +169,30 @@ def view_logs(args):
         time.sleep(0.5)
 
 
+@contextmanager
+def stop_on_interrupt():
+    stop_event = threading.Event()
+    if threading.current_thread() is not threading.main_thread():
+        yield stop_event.is_set
+        return
+
+    previous = {}
+
+    def handle_stop(signum, frame):
+        if stop_event.is_set():
+            raise KeyboardInterrupt
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous[sig] = signal.getsignal(sig)
+        signal.signal(sig, handle_stop)
+    try:
+        yield stop_event.is_set
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def main(argv=None):
     parser = build_parser()
     defaults = argparse.Namespace(entity=None, run_id=None, command=None)
@@ -186,7 +213,10 @@ def main(argv=None):
     if command == "extract":
         if args.run_id is not None:
             parser.error("Lệnh 'extract' không hỗ trợ --run-id.")
-        return runner.execute_pipeline("extract", entities, runner.Options(), config=config)
+        with stop_on_interrupt() as should_stop:
+            return runner.execute_pipeline(
+                "extract", entities, runner.Options(should_stop=should_stop), config=config
+            )
 
     if command == "load":
         if args.run_id is None:
@@ -208,7 +238,10 @@ def main(argv=None):
             parser.error("Lệnh 'all' chỉ nhận 1 --run-id.")
     else:
         run_id = None
-    return runner.execute_pipeline("all", entities, runner.Options(run_id=run_id), config=config)
+    with stop_on_interrupt() as should_stop:
+        return runner.execute_pipeline(
+            "all", entities, runner.Options(run_id=run_id, should_stop=should_stop), config=config
+        )
 
 
 if __name__ == "__main__":
