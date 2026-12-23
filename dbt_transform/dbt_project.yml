@@ -13,6 +13,9 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+on-run-end:
+  - "{{ log_dbt_run_results(results) }}"
+
 models:
   dbt_transform:
     staging:
