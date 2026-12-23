@@ -265,7 +265,6 @@
                     {% endif %}
                 {% endif %}
             {% endfor %}
-            {% do adapter.commit() %}
         {% endif %}
     {% endif %}
 {% endmacro %}
