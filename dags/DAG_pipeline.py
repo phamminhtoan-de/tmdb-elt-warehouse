@@ -1,15 +1,48 @@
 from datetime import timedelta
+import logging
 
 import pendulum
 from airflow.sdk import Param, TaskGroup, Variable, dag, task
 
 from src.config.settings import load_ingestion_config
-from src.pipeline.dag_common import (
-    DBT_TIMEOUT, INGESTION_POOL, INIT_TIMEOUT, LOAD_TIMEOUT,
-    PIPELINE_PYTHON, RUN_ID_PATTERN, build_dbt_command,
-    log_failure_callback,
-)
 from src.pipeline.ops_plan import VALID_MODES, build_bronze_inputs, build_plan
+
+
+PIPELINE_PYTHON = "/opt/venvs/pipeline/bin/python"
+DBT_BIN = "/opt/venvs/pipeline/bin/dbt"
+INGESTION_POOL = "tmdb_ingestion"
+
+INIT_TIMEOUT = timedelta(minutes=10)
+LOAD_TIMEOUT = timedelta(minutes=20)
+DBT_TIMEOUT = timedelta(minutes=30)
+
+RUN_ID_PATTERN = r"^$|^[A-Za-z0-9_.:=-]+$"
+
+log = logging.getLogger("tmdb.dag")
+
+
+def log_failure_callback(context):
+    ti = context.get("task_instance")
+    log.error(
+        "TMDB task FAILED | dag=%s | task=%s | run=%s | try=%s | map_index=%s",
+        getattr(ti, "dag_id", None),
+        getattr(ti, "task_id", None),
+        getattr(ti, "run_id", None),
+        getattr(ti, "try_number", None),
+        getattr(ti, "map_index", None),
+    )
+
+
+def build_dbt_command(select, target_name, indirect_selection="cautious"):
+    return (
+        f"{DBT_BIN} build "
+        "--project-dir /opt/tmdb/dbt_transform "
+        "--profiles-dir /opt/tmdb/dbt_transform "
+        f"--target-path /tmp/dbt_target/{target_name} "
+        f"--log-path /tmp/dbt_logs/{target_name} "
+        f"--indirect-selection {indirect_selection} "
+        f"{select}"
+    )
 
 
 def dbt_model_task(model_name, indirect_selection="cautious"):
@@ -29,7 +62,6 @@ TASK_LOG_FIELDS = {
 
 
 def log_dag_end(context):
-    import logging
     from datetime import datetime, timezone
     from src.logger import airflow_context, get_ingestion_logger, log_event
 

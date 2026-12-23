@@ -11,5 +11,7 @@ dbt_transform/dbt_packages/
 tests/
 !/tests/
 /tests/*
-!/tests/log_support.py
+!/tests/helpers.py
+!/tests/test_cli_and_plan.py
+!/tests/test_extract.py
 !/tests/test_logger.py

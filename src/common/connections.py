@@ -1,6 +1,7 @@
 import logging
 import hashlib
 from pathlib import Path
+import random
 import re
 import time
 
@@ -8,7 +9,6 @@ import psycopg2
 from psycopg2 import extensions as pg_extensions
 from psycopg2 import sql
 
-from src.common.retry import compute_backoff_delay, parse_retry_config
 from src.config.settings import (
     DB_HOST,
     DB_NAME,
@@ -26,7 +26,24 @@ RETRYABLE_DB_ERRORS = (
 )
 
 
-def run_with_retry(fn, retry_config, logger, phase):
+def compute_backoff_delay(attempt, base_delay=1.0, max_delay=15.0, jitter=True):
+    delay = min(float(max_delay), float(base_delay) * (2 ** attempt))
+    if jitter:
+        return random.uniform(delay * 0.5, delay)
+    return delay
+
+
+def parse_retry_config(retry_config):
+    cfg = retry_config or {}
+    return (
+        int(cfg.get("max_retries", 3)),
+        float(cfg.get("base_delay_seconds", 1.0)),
+        float(cfg.get("max_delay_seconds", 15.0)),
+        bool(cfg.get("jitter", True)),
+    )
+
+
+def run_with_database_retry(fn, retry_config, logger):
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_config)
     log = logger or get_ingestion_logger("load")
 
@@ -35,22 +52,18 @@ def run_with_retry(fn, retry_config, logger, phase):
             result = fn()
         except RETRYABLE_DB_ERRORS as exc:
             if attempt >= max_retries:
-                log_event(log, "FAILED", stage="DATABASE", phase=phase, reason="retry_exhausted",
+                log_event(log, "FAILED", stage="DATABASE", phase="connect", reason="retry_exhausted",
                           level=logging.ERROR, exc_info=True)
                 raise
             sleep_sec = compute_backoff_delay(attempt, base_delay, max_delay, jitter)
-            log_event(log, "RETRYING", stage="DATABASE", phase=phase, attempt=attempt + 1,
+            log_event(log, "RETRYING", stage="DATABASE", phase="connect", attempt=attempt + 1,
                       event="retry_scheduled", level=logging.WARNING, max_retries=max_retries,
                       wait_s=sleep_sec, error_type=type(exc).__name__, error_message=str(exc))
             time.sleep(sleep_sec)
         else:
             if attempt:
-                log_event(log, "RECOVERED", stage="DATABASE", phase=phase, retries=attempt)
+                log_event(log, "RECOVERED", stage="DATABASE", phase="connect", retries=attempt)
             return result
-
-
-def run_with_database_retry(fn, retry_config=None, logger=None):
-    return run_with_retry(fn, retry_config, logger, phase="connect")
 
 
 def get_connection(retry_config=None, logger=None):
@@ -80,24 +93,6 @@ def get_connection(retry_config=None, logger=None):
     return run_with_database_retry(connect, retry_config=retry_config, logger=logger)
 
 
-def run_transaction_with_retry(fn, retry_config=None, logger=None):
-    log = logger or get_ingestion_logger("load")
-
-    def attempt_transaction():
-        conn = None
-        try:
-            conn = get_connection(retry_config=retry_config, logger=log)
-            return fn(conn)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    return run_with_retry(attempt_transaction, retry_config, log, phase="transaction")
-
-
 def validate_identifier(name):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         raise ValueError(f"Tên schema không hợp lệ: {name!r}")
@@ -116,39 +111,13 @@ def initialize_warehouse_schemas(
 
     query = sql.SQL(ddl_sql).format(
         metadata=sql.Identifier(metadata_schema),
+        metadata_literal=sql.Literal(metadata_schema),
         bronze=sql.Identifier(target_schema),
     )
 
     with conn:
         with conn.cursor() as cur:
             cur.execute(query)
-        run_migration_sql(
-            conn,
-            Path(SQL_INIT_PATH).parent / "migrations" / "001_rename_watermark_columns.sql",
-            target_schema=target_schema,
-            metadata_schema=metadata_schema,
-        )
-
-
-def run_migration_sql(
-    conn,
-    sql_path,
-    target_schema="bronze",
-    metadata_schema="metadata",
-):
-    target_schema = validate_identifier(target_schema)
-    metadata_schema = validate_identifier(metadata_schema)
-    migration_sql = Path(sql_path).read_text(encoding="utf-8")
-
-    query = sql.SQL(migration_sql).format(
-        metadata=sql.Identifier(metadata_schema),
-        metadata_literal=sql.Literal(metadata_schema),
-        bronze=sql.Identifier(target_schema),
-        bronze_literal=sql.Literal(target_schema),
-    )
-
-    with conn.cursor() as cur:
-        cur.execute(query)
 
 
 def compute_entity_lock_key(pipeline_name, entity):

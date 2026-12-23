@@ -6,11 +6,47 @@ import time
 import requests
 
 from src.logger import get_ingestion_logger, log_event
-from src.common.retry import compute_backoff_delay
-from src.common.validators import (
-    ExtractValidationError,
-    validate_json_object,
-)
+from src.common.connections import compute_backoff_delay
+
+
+class ExtractValidationError(Exception):
+    pass
+
+
+def validate_json_object(data, endpoint):
+    if not isinstance(data, dict):
+        raise ExtractValidationError(
+            f"Response từ {endpoint} không phải JSON object (nhận {type(data).__name__})"
+        )
+    return data
+
+
+def validate_changes_page(data, endpoint):
+    validate_json_object(data, endpoint)
+    results = data.get("results")
+    if not isinstance(results, list):
+        raise ExtractValidationError(
+            f"Response từ {endpoint} thiếu mảng 'results' hợp lệ"
+        )
+    total_pages = data.get("total_pages", 1)
+    if isinstance(total_pages, bool) or not isinstance(total_pages, int) or total_pages < 0:
+        raise ExtractValidationError(
+            f"Response từ {endpoint} có 'total_pages' không hợp lệ: {total_pages!r}"
+        )
+    return data
+
+
+def validate_genres_response(data, response_key, endpoint):
+    validate_json_object(data, endpoint)
+    genres = data.get(response_key)
+    if not isinstance(genres, list):
+        raise ExtractValidationError(
+            f"Response từ {endpoint} thiếu danh sách '{response_key}'"
+        )
+    for item in genres:
+        if not isinstance(item, dict):
+            raise ExtractValidationError(f"Phần tử genre không phải dict tại {endpoint}")
+    return genres
 
 
 class TMDBAuthError(Exception):
@@ -107,13 +143,6 @@ class TMDBApiClient:
                     pass
             self._sessions.clear()
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()
-        return False
-
     def compute_429_delay(self, attempt, retry_after_header):
         retry_after = parse_retry_after(retry_after_header)
         if retry_after is not None:
@@ -149,7 +178,7 @@ class TMDBApiClient:
         except ValueError as exc:
             raise ExtractValidationError(f"JSON không hợp lệ tại {endpoint}: {exc}") from exc
         validate_json_object(data, endpoint)
-        return {"not_found": False, "status_code": res.status_code, "data": data}
+        return {"not_found": False, "data": data}
 
     def get_json(self, endpoint, params=None, allow_404_soft_delete=False):
         url = f"{self.base_url}{endpoint}"
@@ -174,7 +203,7 @@ class TMDBApiClient:
                 if allow_404_soft_delete:
                     log_event(self.logger, "NOT_FOUND", stage="API", level=logging.WARNING,
                               endpoint=endpoint, http_status=status)
-                    return {"not_found": True, "status_code": status, "data": None}
+                    return {"not_found": True, "data": None}
                 raise TMDBApiError(f"Không tìm thấy endpoint (HTTP 404): {endpoint}")
 
             if status in self.retry_statuses:

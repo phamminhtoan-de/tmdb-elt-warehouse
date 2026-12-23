@@ -14,7 +14,7 @@
 
 ### Tính năng chính
 - [x] Thu thập tự động 4 nhóm dữ liệu (`movie_genres`, `movies`, `tv`, `people`) theo lịch hằng ngày trên Airflow.
-- [x] Hỗ trợ 2 chế độ trích xuất: `incremental` (mặc định, gọi Changes API theo cửa sổ ngày UTC) và `full` (đọc TMDB Daily ID Exports, sắp theo độ phổ biến giảm dần).
+- [x] Chế độ `full` mặc định đọc TMDB Daily ID Exports theo độ phổ biến giảm dần. Chế độ `incremental` gọi Changes API theo cửa sổ ngày UTC.
 - [x] Chốt đợt dữ liệu trên MinIO bằng file Parquet nén Snappy và manifest `_SUCCESS`.
 - [x] Dừng và tiếp tục an toàn ở chế độ `full` nhờ checkpoint trong PostgreSQL, giới hạn mỗi phiên (`max_batches_per_run`, `max_duration_minutes`), biến Airflow `tmdb_extract_stop` và bắt tín hiệu `SIGINT`/`SIGTERM`.
 - [x] Nạp dữ liệu idempotent bằng PostgreSQL `COPY`, đối soát số dòng với manifest và rollback nếu lỗi.
@@ -77,7 +77,7 @@ tmdb_elt_warehouse/
 ├── dbt_transform/
 │   ├── dbt_project.yml                # Cấu hình schema và materialization
 │   ├── macros/
-│   │   └── generate_schema_name.sql   # Tùy chỉnh tên schema theo tầng
+│   │   └── generate_schema_name.sql   # Đặt tên schema và đồng bộ batch Silver, Gold
 │   └── models/
 │       ├── staging/                   # 4 model stg_* (silver_stg)
 │       ├── intermediate/              # 7 model int_* (silver_int)
@@ -87,15 +87,15 @@ tmdb_elt_warehouse/
 ├── src/
 │   ├── cli.py                         # Giao diện dòng lệnh extract / load / all
 │   ├── logger.py                      # Logging UTC có xoay vòng file
-│   ├── common/                        # MinIO client, Parquet, retry, validator
+│   ├── common/                        # MinIO, Parquet, kết nối PostgreSQL và retry
 │   ├── config/
 │   │   ├── ingestion.yaml             # Cấu hình entity, mode, giới hạn phiên, retry
 │   │   └── settings.py                # Đọc .env và kiểm tra cấu hình
 │   ├── extract/                       # TMDB API client, extractor, MinIO writer
-│   ├── load/                          # Kết nối PostgreSQL, loader COPY, state_store
-│   ├── pipeline/                      # Runner, tasks, ops_plan, dag_common
-│   └── sql/                           # DDL khởi tạo schema và migration
-├── tests/                             # Kiểm thử Python (unittest) và cấu trúc DAG
+│   ├── load/                          # Loader COPY và state_store
+│   ├── pipeline/                      # Runner, tasks và ops_plan
+│   └── sql/                           # Khởi tạo schema và nâng cấp bảng watermark
+├── tests/                             # Unit tests thuần (unittest, không cần DB/Airflow)
 ├── .env.example                       # Biến môi trường mẫu
 ├── docker-compose.yml                 # MinIO, Airflow DB, Airflow
 ├── Dockerfile.airflow                 # Image Airflow 3.4.1 + Python 3.12 + dbt
@@ -117,13 +117,13 @@ tmdb_elt_warehouse/
 ### 6.2. Thu thập toàn bộ (`source=api`, `mode=full`)
 1. Pipeline tải file TMDB Daily ID Exports (`.json.gz`), loại bỏ bản ghi `adult=true`, sắp theo `popularity` giảm dần và đóng băng thành `full_ids.json` + các trang `ids-*.json`.
 2. Fetch chi tiết theo từng batch và ghi `part-*.parquet` lên MinIO.
-3. Phiên tự dừng êm khi đạt `extract.full.max_batches_per_run` (mặc định 100 batch ≈ 10.000 ID), `max_duration_minutes`, nhận `SIGINT`/`SIGTERM`, hoặc khi Airflow Variable `tmdb_extract_stop=true`.
+3. Phiên dừng khi đạt giới hạn số batch hoặc thời gian đã đặt, khi CLI nhận `SIGINT`/`SIGTERM` hoặc khi Airflow Variable `tmdb_extract_stop=true`.
 4. Pipeline hoàn tất batch hiện tại, ghi `_SUCCESS` cho phần đã tải, cập nhật checkpoint và chuyển sang nạp `bronze` → `silver` → `gold`.
-5. Lần trigger sau với `force=false` tự đọc lại `full_ids.json` và tiếp tục từ `chunk_index` đã lưu; `force=true` tải danh sách ID mới.
+5. Với `force=false`, phiên mới tiếp tục danh sách còn dở kể cả khi đã sang ngày khác. Khi đã xử lý hết, một `run_id` mới có ngày UTC sau ngày yêu cầu danh sách sẽ tải lại export. Chạy lại cùng `run_id` vẫn dùng checkpoint. Với `force=true`, DAG khởi tạo danh sách mới.
 
 ### 6.3. Nạp lại từ MinIO (`source=parquet`)
 1. `scan_minio` liệt kê các thư mục có `_SUCCESS` theo phạm vi `scope` (`pending_only`, `specific_runs`, `date_range`, `all`).
-2. Đối chiếu `metadata.ingestion_batches` để lọc các đợt chưa nạp (hoặc chọn nạp thay thế với `replace=true`).
+2. `pending_only` chỉ xét các đợt chưa nạp. `all` quét mọi đợt và chỉ nạp lại đợt đã thành công khi bật `replace=true`.
 3. Nếu `dry_run=true`, DAG chỉ liệt kê danh sách mà không ghi dữ liệu; ngược lại tiếp tục `load_bronze` → `silver` → `gold`.
 
 ### 6.4. Chạy CLI cục bộ
@@ -359,7 +359,8 @@ python -m src.cli logs --run-id a8f1c2
 - **Watermark chặt:** Chỉ cập nhật `pipeline_watermarks` cho API incremental không chỉ định `start_date`/`end_date` (hoặc Parquet khi bật `update_watermark=yes` và có `end_date`/`synced_date`). Chế độ `full` không đẩy watermark incremental.
 - **Xử lý bản ghi xóa & nội dung người lớn:** HTTP 404 khi gọi API chi tiết ghi `is_deleted=true` (theo `load.append.soft_delete_on_404: true`) để Silver loại khỏi bảng active. Chế độ `full` bỏ qua mọi ID có `adult=true`.
 - **Khử trùng theo ngày:** Ngày snapshot lấy từ `extracted_at` theo UTC; mỗi phim/TV có tối đa một bản ghi mỗi ngày trong `fct_*_daily_snapshot` (bản mới nhất trong ngày đó).
-- **Giới hạn phiên `full` & dừng êm:** Mặc định `extract.full.max_batches_per_run: 100`. Compose đặt `stop_grace_period: 60s` để kịp hoàn tất batch và ghi `_SUCCESS` khi dừng container hoặc nhấn `Ctrl+C`.
+- **Giới hạn phiên `full`** mặc định không giới hạn số batch hoặc thời lượng. Compose đặt `stop_grace_period: 60s`.
+- **Thay thế batch** dùng `batch_id` và `loaded_at` để phát hiện phiên bản cũ. Với phim và TV, dbt tính lại các bảng intermediate liên quan khi thay batch hoặc nâng cấp bảng theo dõi lần đầu. Gold loại bỏ các snapshot đã mất. Các đợt chỉ thêm mới vẫn chạy incremental.
 - **Quy tắc tính doanh thu/ROI:** `roi = (revenue - budget) / budget`. Khi cộng tổng doanh thu, phải dùng bảng mức 1 dòng/phim (`mart_revenue_analytics` hoặc `mart_movie_analytics`), tránh nối với thể loại gây tính trùng.
 - **Ràng buộc cờ CLI:** Truyền `--run-id` cho `load` hoặc `all` bắt buộc kèm đúng 1 `--entity`; lệnh `extract` không chấp nhận `--run-id`.
 - **Thứ tự điều phối:** Khi chạy `load` mà không có batch mới nào được nạp, DAG bỏ qua Silver và Gold.
@@ -374,16 +375,16 @@ python -m src.cli logs --run-id a8f1c2
 
 ## 12. Kiểm thử (Testing)
 
-Chạy nhanh các test không cần PostgreSQL:
-
-```powershell
-python -m unittest tests.test_cli_flags tests.test_ops_plan_and_discovery -v
-```
-
-Chạy toàn bộ bộ kiểm thử (các test tích hợp tạo và xóa schema tạm trong PostgreSQL, nên trỏ `.env` tới database kiểm thử riêng; 2 test cấu trúc DAG cần môi trường image Airflow):
+Chạy toàn bộ bộ unit test offline (không cần PostgreSQL, MinIO hay image Airflow):
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+Chạy riêng từng nhóm (`test_cli_and_plan`, `test_extract`, `test_logger`):
+
+```powershell
+python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
 ```
 
 Ngoài ra, khi pipeline chạy trên Airflow, mỗi task dbt thực thi `dbt build` để kiểm tra ràng buộc dữ liệu ở cả Silver và Gold.

@@ -1,4 +1,8 @@
-{{ config(materialized='incremental', incremental_strategy='append', indexes=[{'columns': ['batch_id']}]) }}
+{{ config(
+    materialized='incremental', incremental_strategy='append',
+    indexes=[{'columns': ['batch_id']}],
+    pre_hook="{{ remove_replaced_batches('movies') }}"
+) }}
 
 with source as (
 

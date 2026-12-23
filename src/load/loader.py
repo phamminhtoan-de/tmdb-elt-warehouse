@@ -9,14 +9,23 @@ from time import monotonic
 from psycopg2 import sql
 
 from src.logger import get_ingestion_logger, log_event
-from src.load.state_store import StateStore
-from src.common.validators import (
+from src.common.parquet import (
     ParquetValidationError,
-    load_validated_manifest,
     load_validated_parquet_table,
-    validate_manifest_structure,
-    validate_post_load_count,
 )
+
+
+class LoadValidationError(Exception):
+    pass
+
+
+def validate_post_load_count(actual_count, expected_count, target_schema, target_table, batch_id):
+    if int(actual_count) != int(expected_count):
+        raise LoadValidationError(
+            f"Đối soát số lượng thất bại tại {target_schema}.{target_table} "
+            f"(batch_id={batch_id}): kỳ vọng {expected_count}, thực tế {actual_count}"
+        )
+    return int(actual_count)
 
 
 def format_copy_cell_payload(value):
@@ -35,7 +44,7 @@ def format_copy_cell_timestamp(value):
     return str(value)
 
 
-def append_to_target(cur, target_schema, target_table, rows, batch_size=500):
+def append_to_target(cur, target_schema, target_table, rows):
     copy_sql = sql.SQL(
         "COPY {schema}.{table} (id, payload, is_deleted, batch_id, extracted_at) "
         "FROM STDIN WITH (FORMAT CSV, NULL '')"
@@ -44,21 +53,8 @@ def append_to_target(cur, target_schema, target_table, rows, batch_size=500):
         table=sql.Identifier(target_table),
     )
 
-    chunk_size = max(1, int(batch_size))
-    inserted_total = 0
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    buffered_count = 0
-
-    def flush():
-        nonlocal inserted_total, buffered_count
-        buf.seek(0)
-        cur.copy_expert(copy_sql, buf)
-        inserted_total += max(0, cur.rowcount)
-        buf.seek(0)
-        buf.truncate(0)
-        buffered_count = 0
-
     for row in rows:
         row_id, payload, is_deleted, batch_id, extracted_at = row
         writer.writerow(
@@ -70,14 +66,8 @@ def append_to_target(cur, target_schema, target_table, rows, batch_size=500):
                 format_copy_cell_timestamp(extracted_at),
             ]
         )
-        buffered_count += 1
-        if buffered_count >= chunk_size:
-            flush()
-
-    if buffered_count > 0:
-        flush()
-
-    return inserted_total
+    buf.seek(0)
+    cur.copy_expert(copy_sql, buf)
 
 
 def count_loaded_batch_rows(cur, target_schema, target_table, batch_id):
@@ -123,31 +113,6 @@ def iterate_validated_part_chunks(table, batch_size=500, soft_delete_on_404=True
             yield chunk_rows
 
 
-def prepare_load_input(
-    storage,
-    parquet_path,
-    manifest,
-    allow_zero_records,
-    entity,
-    run_id,
-):
-    if manifest is None:
-        return load_validated_manifest(
-            storage,
-            parquet_path,
-            allow_zero_records=allow_zero_records,
-            entity=entity,
-            run_id=run_id,
-        )
-    return validate_manifest_structure(
-        manifest,
-        allow_zero_records=allow_zero_records,
-        entity=entity,
-        run_id=run_id,
-        label=parquet_path,
-    )
-
-
 @dataclass(frozen=True)
 class LoadSpec:
     entity: str
@@ -160,14 +125,10 @@ class LoadSpec:
     batch_size: int
     soft_delete_on_404: bool
     verify_post: bool
-    allow_zero_records: bool
     replace: bool
 
 
 def copy_manifest_parts(cur, storage, manifest, spec):
-    if storage is None:
-        raise ValueError("Thiếu MinioStorage để đọc dữ liệu từ MinIO")
-
     raw_rows_read = 0
     eligible_rows_loaded = 0
 
@@ -198,7 +159,6 @@ def copy_manifest_parts(cur, storage, manifest, spec):
                     spec.target_schema,
                     spec.target_table,
                     chunk_rows,
-                    batch_size=spec.batch_size,
                 )
         del table
 
@@ -207,8 +167,6 @@ def copy_manifest_parts(cur, storage, manifest, spec):
         raise ParquetValidationError(
             f"Tổng số dòng trong các part ({raw_rows_read}) không khớp manifest ({manifest_total}) tại {spec.parquet_path}"
         )
-    if not spec.allow_zero_records and raw_rows_read == 0:
-        raise ParquetValidationError(f"Dataset Parquet rỗng (0 dòng) tại {spec.parquet_path}")
 
     return eligible_rows_loaded
 
@@ -291,18 +249,17 @@ def load_parquet_to_target(
     parquet_path,
     run_id,
     load_config,
-    state_store=None,
+    *,
+    state_store,
     synced_date=None,
     logger=None,
-    storage=None,
-    manifest=None,
-    allow_zero_records=True,
+    storage,
+    manifest,
     replace=False,
 ):
     started = monotonic()
     log = logger or get_ingestion_logger("load")
     target_schema = load_config["target_schema"]
-    metadata_schema = load_config["metadata_schema"]
     target_table = load_config["entities"][entity]["table"]
 
     append_cfg = load_config.get("append") or {}
@@ -313,16 +270,7 @@ def load_parquet_to_target(
     verify_post = bool(val_cfg.get("verify_post_load_counts", True))
 
     batch_id = str(run_id)
-    manifest = prepare_load_input(
-        storage=storage,
-        parquet_path=parquet_path,
-        manifest=manifest,
-        allow_zero_records=allow_zero_records,
-        entity=entity,
-        run_id=run_id,
-    )
-
-    store = state_store or StateStore(conn, metadata_schema=metadata_schema)
+    store = state_store
     mode = manifest.get("mode", "incremental")
     spec = LoadSpec(
         entity=entity,
@@ -335,7 +283,6 @@ def load_parquet_to_target(
         batch_size=batch_size,
         soft_delete_on_404=soft_delete_on_404,
         verify_post=verify_post,
-        allow_zero_records=allow_zero_records,
         replace=replace,
     )
     log_event(log, "STARTED", entity=entity, run_id=run_id, mode=mode, target=f"{target_schema}.{target_table}")

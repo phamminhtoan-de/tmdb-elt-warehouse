@@ -17,7 +17,7 @@ from src.config.settings import (
     validate_config,
 )
 from src.extract.api_client import TMDBApiClient
-from src.load.connections import (
+from src.common.connections import (
     RETRYABLE_DB_ERRORS,
     compute_backoff_delay,
     get_connection,
@@ -31,7 +31,7 @@ from src.logger import current_context, get_ingestion_logger, log_context, log_e
 from src.load.state_store import StateStore
 from src.pipeline.tasks import build_storage, initialize_database_task, reset_extract, run_extract_task, run_load_task
 from src.extract.extractor import parse_utc_date
-from src.common.validators import load_validated_manifest
+from src.common.parquet import load_validated_manifest
 
 RUN_KEY_RE = re.compile(r"^(?P<entity>[^/]+)/run_id=(?P<run_id>[^/]+)/_SUCCESS$")
 
@@ -66,23 +66,11 @@ def discover_runs(storage, entity, run_ids=None, from_date=None, to_date=None):
                 "entity": entity,
                 "run_id": run_id,
                 "parquet_path": storage.build_uri(build_run_prefix(entity, run_id)),
-                "end_date": None,
                 "last_modified": last_modified,
             }
         )
     items.sort(key=lambda item: (item["last_modified"] is None, item["last_modified"], item["run_id"]))
     return items
-
-
-def resolve_load_parquet_path(conn, metadata_schema, run_id, entity):
-    store = StateStore(conn, metadata_schema=metadata_schema)
-    cp = store.get_checkpoint(run_id, entity, "detail_fetch")
-    if cp and cp.get("parquet_path"):
-        return cp["parquet_path"]
-    raise ValueError(
-        f"Không tìm thấy checkpoint detail_fetch cho entity={entity!r}, run_id={run_id!r}. "
-        "Hãy chạy extract trước."
-    )
 
 
 def close_connection_safely(conn):
@@ -111,7 +99,6 @@ def run_load_on_state(
     storage,
     load_logger,
     *,
-    resolve_parquet_from_checkpoint=False,
     replace=False,
     update_watermark=True,
 ):
@@ -120,7 +107,6 @@ def run_load_on_state(
     max_retries, base_delay, max_delay, jitter = parse_retry_config(retry_cfg)
 
     original_conn = state.conn
-    current_parquet = parquet_path
 
     for attempt in range(max_retries + 1):
         try:
@@ -129,20 +115,13 @@ def run_load_on_state(
                     log_event(load_logger, "BUSY", entity=entity, run_id=run_id,
                               level=logging.WARNING, reason="lock_not_reacquired")
                     return None, "BUSY"
-            if resolve_parquet_from_checkpoint or not current_parquet:
-                current_parquet = resolve_load_parquet_path(
-                    conn=state.conn,
-                    metadata_schema=load_cfg["metadata_schema"],
-                    run_id=run_id,
-                    entity=entity,
-                )
             load_res = run_load_task(
                 entity=entity,
                 run_id=run_id,
-                parquet_path=current_parquet,
+                parquet_path=parquet_path,
                 synced_date=synced_date,
                 conn=state.conn,
-                config_override=config,
+                config=config,
                 storage=storage,
                 replace=replace,
                 update_watermark=update_watermark,
@@ -172,38 +151,6 @@ def run_load_on_state(
                 state.conn = None
                 state.lock_held = False
             raise
-
-
-def run_load_with_session_lock(
-    conn,
-    pipeline_name,
-    entity,
-    run_id,
-    parquet_path,
-    synced_date,
-    config,
-    storage,
-    load_logger,
-    resolve_parquet_from_checkpoint=False,
-    replace=False,
-    update_watermark=True,
-):
-    state = SessionState(conn=conn, lock_held=True)
-    load_res, status = run_load_on_state(
-        state,
-        pipeline_name,
-        entity,
-        run_id,
-        parquet_path,
-        synced_date,
-        config,
-        storage,
-        load_logger,
-        resolve_parquet_from_checkpoint=resolve_parquet_from_checkpoint,
-        replace=replace,
-        update_watermark=update_watermark,
-    )
-    return load_res, status, state.conn, state.lock_held
 
 
 @dataclass(frozen=True)
@@ -242,7 +189,6 @@ class RunContext:
     storage: Any
     api_client: Any
     args: Options
-    mode: str
     full: bool
     run_id: str
     run_date_utc: str
@@ -382,7 +328,7 @@ def execute_entity_step(state, ctx, entity, results):
                     end_date=ctx.args.end_date,
                     api_client=ctx.api_client,
                     conn=state.conn,
-                    config_override=ctx.config,
+                    config=ctx.config,
                     storage=ctx.storage,
                     force=ctx.args.force,
                     should_stop=ctx.args.should_stop or (lambda: False),
@@ -394,21 +340,17 @@ def execute_entity_step(state, ctx, entity, results):
                     state.lock_held = False
                     raise RuntimeError(f"Mất session giữ khóa sau extract {entity} ({ctx.run_id})")
 
-            path = ext_res["parquet_path"] if ext_res else resolve_load_parquet_path(
-                state.conn, load_cfg["metadata_schema"], ctx.run_id, entity
-            )
             load_res, status = run_load_on_state(
                 state=state,
                 pipeline_name=ctx.pipeline_name,
                 entity=entity,
                 run_id=ctx.run_id,
-                parquet_path=path,
+                parquet_path=ext_res["parquet_path"] if ext_res else None,
                 synced_date=ctx.args.synced_date or (ext_res and ext_res["window_end_date"]),
                 config=ctx.config,
                 storage=ctx.storage,
                 load_logger=ctx.load_logger,
-                resolve_parquet_from_checkpoint=ext_res is None,
-                replace=ctx.args.replace or ctx.args.force,
+                replace=ctx.args.replace,
                 update_watermark=ctx.update_watermark,
             )
             if status == "BUSY":
@@ -456,7 +398,7 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
                 results = execute_full_pipeline(entities, args, config, initialize)
             else:
                 results = execute(command, entities, args, config, initialize, planned_ids, lock_wait_seconds,
-                                  pipeline_name, mode, full, run_date_utc, run_id)
+                                  pipeline_name, full, run_date_utc, run_id)
         except Exception:
             log_event(logger, "FAILED", stage=command.upper(), level=logging.ERROR, exc_info=True)
             log_summary(logger, command, {"pipeline": {"status": "FAILED"}}, started, end=standalone)
@@ -468,7 +410,7 @@ def execute_pipeline(command, entities, args, *, config=None, initialize=True, p
 
 
 def execute(command, entities, args, config, initialize, planned_ids, lock_wait_seconds,
-            pipeline_name, mode, full, run_date_utc, run_id):
+            pipeline_name, full, run_date_utc, run_id):
     extract_cfg = config["extract"]
     load_cfg = config["load"]
     extract_logger = get_ingestion_logger("extract")
@@ -483,7 +425,7 @@ def execute(command, entities, args, config, initialize, planned_ids, lock_wait_
         storage = build_storage(config)
 
         if command == "init" or initialize:
-            init_info = initialize_database_task(conn=state.conn, config_override=config, storage=storage)
+            init_info = initialize_database_task(conn=state.conn, config=config, storage=storage)
         if command == "init":
             log_event(load_logger, "COMPLETED", stage="INIT", target_schema=init_info["target_schema"],
                       metadata_schema=init_info["metadata_schema"], bucket=init_info["bucket"])
@@ -504,7 +446,6 @@ def execute(command, entities, args, config, initialize, planned_ids, lock_wait_
             storage=storage,
             api_client=api_client,
             args=args,
-            mode=mode,
             full=full,
             run_id=run_id,
             run_date_utc=run_date_utc,
@@ -590,12 +531,14 @@ def scan_entity(entity, plan):
     conn = get_connection(retry_config=config["load"].get("retry"), logger=log)
     try:
         store = StateStore(conn, config["load"]["metadata_schema"])
-        done = store.get_successful_runs(entity, matched)
+        done = set() if plan["replace"] else store.get_successful_runs(entity, matched)
+        pending_only = plan["scope"] == "pending_only"
         ids = []
         for item in items:
             rid = item["run_id"]
-            if rid in done and not plan["replace"]:
-                log_event(log, "SKIPPED", entity=entity, run_id=rid, mode="scan", reason="already_loaded")
+            if rid in done:
+                if not pending_only:
+                    log_event(log, "SKIPPED", entity=entity, run_id=rid, mode="scan", reason="already_loaded")
                 continue
             manifest = load_validated_manifest(storage, item["parquet_path"], entity=entity, run_id=rid)
             if manifest.get("mode") != "full" and plan["update_watermark"] and not plan["synced_date"]:
@@ -606,7 +549,8 @@ def scan_entity(entity, plan):
                       rows=manifest["total_records"], replace=plan["replace"])
             ids.append(rid)
         log_event(log, "COMPLETED", stage="SUMMARY", command="scan", entity=entity, event="summary",
-                  matched=len(matched), planned=len(ids), duration_s=round(time.monotonic() - started, 3))
+                  matched=len(ids) if pending_only else len(matched), planned=len(ids),
+                  duration_s=round(time.monotonic() - started, 3))
         return {"entity": entity, "matched": matched if plan["run_ids"] else [], "ids": ids}
     finally:
         close_connection_safely(conn)

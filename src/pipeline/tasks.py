@@ -1,41 +1,43 @@
-import logging
-from contextlib import ExitStack
-
 from src.config.settings import (
-    INGESTION_CONFIG_PATH,
     MINIO_ACCESS_KEY,
     MINIO_BUCKET,
     MINIO_ENDPOINT,
     MINIO_SECRET_KEY,
     MINIO_SECURE,
     SQL_INIT_PATH,
-    TMDB_ACCESS_TOKEN,
-    TMDB_BASE_URL,
-    load_ingestion_config,
 )
-from src.extract.api_client import TMDBApiClient
 from src.extract.extractor import (
     extract_entity,
     parse_utc_date,
     get_utc_today,
 )
 from src.extract.minio_writer import build_run_prefix
-from src.load.connections import get_connection, initialize_warehouse_schemas, run_transaction_with_retry
+from src.common.connections import initialize_warehouse_schemas
 from src.load.loader import load_parquet_to_target
 from src.logger import get_ingestion_logger, log_event
 from src.common.minio_client import MinioStorage, is_s3_uri
 from src.load.state_store import StateStore
-from src.common.validators import (
-    load_validated_manifest,
-    validate_required_entities,
-    validate_run_parquet_dataset,
-)
+from src.common.parquet import load_validated_manifest, validate_run_parquet_dataset
+from src.extract.api_client import ExtractValidationError
+
+REQUIRED_ENTITIES = ("movie_genres", "movies", "tv", "people")
 
 
-def load_validated_config(config_path, config_override):
-    config = config_override if config_override is not None else load_ingestion_config(config_path)
-    validate_required_entities(config)
-    return config
+def validate_required_entities(config, required_entities=REQUIRED_ENTITIES):
+    run_order = (config.get("pipeline") or {}).get("run_order") or []
+    extract_entities = (config.get("extract") or {}).get("entities") or {}
+    load_entities = (config.get("load") or {}).get("entities") or {}
+
+    missing_order = [e for e in required_entities if e not in run_order]
+    missing_extract = [e for e in required_entities if e not in extract_entities]
+    missing_load = [e for e in required_entities if e not in load_entities]
+
+    if missing_order or missing_extract or missing_load:
+        raise ExtractValidationError(
+            f"Thiếu bảng bắt buộc trong cấu hình | run_order={missing_order} | "
+            f"extract={missing_extract} | load={missing_load}"
+        )
+    return list(run_order)
 
 
 def reuse_completed_extract(
@@ -89,36 +91,23 @@ def build_storage(config):
     )
 
 
-def initialize_database_task(
-    config_path=INGESTION_CONFIG_PATH,
-    conn=None,
-    config_override=None,
-    storage=None,
-):
-    config = load_validated_config(config_path, config_override)
+def initialize_database_task(*, conn, config, storage):
+    validate_required_entities(config)
     load_cfg = config["load"]
     storage_cfg = (config.get("extract") or {}).get("storage") or {}
-    load_logger = get_ingestion_logger("load")
 
-    with ExitStack() as stack:
-        if conn is None:
-            conn = get_connection(retry_config=load_cfg.get("retry"), logger=load_logger)
-            stack.callback(conn.close)
-
-        active_storage = storage if storage is not None else build_storage(config)
-
-        initialize_warehouse_schemas(
-            conn,
-            sql_path=SQL_INIT_PATH,
-            target_schema=load_cfg["target_schema"],
-            metadata_schema=load_cfg["metadata_schema"],
-        )
-        active_storage.ensure_bucket(retention_days=storage_cfg.get("retention_days"))
-        return {
-            "target_schema": load_cfg["target_schema"],
-            "metadata_schema": load_cfg["metadata_schema"],
-            "bucket": active_storage.bucket,
-        }
+    initialize_warehouse_schemas(
+        conn,
+        sql_path=SQL_INIT_PATH,
+        target_schema=load_cfg["target_schema"],
+        metadata_schema=load_cfg["metadata_schema"],
+    )
+    storage.ensure_bucket(retention_days=storage_cfg.get("retention_days"))
+    return {
+        "target_schema": load_cfg["target_schema"],
+        "metadata_schema": load_cfg["metadata_schema"],
+        "bucket": storage.bucket,
+    }
 
 
 def reset_extract(store, storage, entity, run_id):
@@ -133,19 +122,6 @@ def validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resum
         raise ValueError("Run ID đã dùng cho incremental")
     if not full and "full_ids" in resume_cps:
         raise ValueError("Run ID đã dùng cho full")
-
-
-def prepare_extract_state(
-    store, active_storage, entity, run_id, full, force, parsed_start, parsed_end, extract_logger
-):
-    resume_cps = store.get_entity_checkpoints(run_id, entity)
-    validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
-    if force and not full:
-        log_event(extract_logger, "RESETTING", entity=entity, run_id=run_id, mode="incremental",
-                  level=logging.WARNING, force=True)
-        reset_extract(store, active_storage, entity, run_id)
-        return {}
-    return resume_cps
 
 
 def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, *, full):
@@ -171,18 +147,6 @@ def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, 
     }
 
 
-def resolve_load_synced_date(store, entity, run_id, synced_date, update_watermark):
-    if not update_watermark:
-        return None
-    parsed_synced_date = parse_utc_date(synced_date)
-    if parsed_synced_date is None:
-        cp = store.get_checkpoint(run_id, entity, "detail_fetch") or {}
-        parsed_synced_date = parse_utc_date(cp.get("end_date"))
-    if parsed_synced_date is None:
-        raise ValueError("Thiếu 'synced_date' hoặc checkpoint Extract hợp lệ (YYYY-MM-DD UTC)")
-    return parsed_synced_date
-
-
 def run_extract_task(
     entity,
     run_id,
@@ -190,15 +154,15 @@ def run_extract_task(
     mode=None,
     start_date=None,
     end_date=None,
-    config_path=INGESTION_CONFIG_PATH,
-    api_client=None,
-    conn=None,
-    config_override=None,
-    storage=None,
+    *,
+    api_client,
+    conn,
+    config,
+    storage,
     force=False,
     should_stop=lambda: False,
 ):
-    config = load_validated_config(config_path, config_override)
+    validate_required_entities(config)
     extract_cfg = config["extract"]
     load_cfg = config["load"]
 
@@ -215,141 +179,120 @@ def run_extract_task(
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
 
     extract_logger = get_ingestion_logger("extract")
-    load_logger = get_ingestion_logger("load")
 
-    with ExitStack() as stack:
-        if conn is None:
-            conn = get_connection(retry_config=load_cfg.get("retry"), logger=load_logger)
-            stack.callback(conn.close)
+    store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
+    full = effective_mode == "full"
+    resume_cps = store.get_entity_checkpoints(run_id, entity)
+    validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
+    detail_cp = resume_cps.get("detail_fetch")
 
-        if api_client is None:
-            api_client = TMDBApiClient(
-                base_url=TMDB_BASE_URL,
-                access_token=TMDB_ACCESS_TOKEN,
-                api_config=extract_cfg.get("api") or {},
-                logger=extract_logger,
-            )
-            stack.callback(api_client.close)
-
-        active_storage = storage if storage is not None else build_storage(config)
-
-        store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
-        full = effective_mode == "full"
-        resume_cps = prepare_extract_state(
-            store, active_storage, entity, run_id, full, force, parsed_start, parsed_end, extract_logger
-        )
-        detail_cp = resume_cps.get("detail_fetch")
-
-        if (
-            "full_ids" not in resume_cps
-            and detail_cp is not None
-            and detail_cp.get("status") == "COMPLETED"
-            and is_s3_uri(detail_cp.get("parquet_path"))
-        ):
-            return reuse_completed_extract(
-                entity=entity,
-                run_id=run_id,
-                detail_cp=detail_cp,
-                active_storage=active_storage,
-                allow_zero=allow_zero,
-                parsed_start=parsed_start,
-                parsed_end=parsed_end,
-                run_date_utc=run_date_utc,
-                extract_logger=extract_logger,
-            )
-
-        watermark_date = None if full else store.get_watermark(entity)
-        result = extract_entity(
+    if (
+        "full_ids" not in resume_cps
+        and detail_cp is not None
+        and detail_cp.get("status") == "COMPLETED"
+        and is_s3_uri(detail_cp.get("parquet_path"))
+    ):
+        return reuse_completed_extract(
             entity=entity,
             run_id=run_id,
+            detail_cp=detail_cp,
+            active_storage=storage,
+            allow_zero=allow_zero,
+            parsed_start=parsed_start,
+            parsed_end=parsed_end,
             run_date_utc=effective_run_date,
-            config=config,
-            api_client=api_client,
-            state_store=store,
-            watermark_date=watermark_date,
-            mode=effective_mode,
-            storage=active_storage,
-            start_date_override=parsed_start,
-            end_date_override=parsed_end,
-            resume_cps=resume_cps,
-            logger=extract_logger,
-            force=force,
-            should_stop=should_stop,
+            extract_logger=extract_logger,
         )
-        return finalize_extract_result(
-            entity, run_id, result, active_storage, allow_zero, full=full
-        )
+
+    watermark_date = None if full else store.get_watermark(entity)
+    result = extract_entity(
+        entity=entity,
+        run_id=run_id,
+        run_date_utc=effective_run_date,
+        config=config,
+        api_client=api_client,
+        state_store=store,
+        watermark_date=watermark_date,
+        mode=effective_mode,
+        storage=storage,
+        start_date_override=parsed_start,
+        end_date_override=parsed_end,
+        resume_cps=resume_cps,
+        logger=extract_logger,
+        force=force,
+        should_stop=should_stop,
+    )
+    return finalize_extract_result(
+        entity, run_id, result, storage, allow_zero, full=full
+    )
 
 
 def run_load_task(
     entity,
     run_id,
-    parquet_path,
+    parquet_path=None,
     synced_date=None,
-    config_path=INGESTION_CONFIG_PATH,
-    conn=None,
-    config_override=None,
-    storage=None,
+    *,
+    conn,
+    config,
+    storage,
     replace=False,
     update_watermark=True,
 ):
-    config = load_validated_config(config_path, config_override)
+    validate_required_entities(config)
     extract_cfg = config["extract"]
     load_cfg = config["load"]
 
     if entity not in load_cfg["entities"]:
         raise ValueError(f"Entity không hợp lệ: {entity!r}")
 
+    store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
+    checkpoint = None
+    if parquet_path is None:
+        checkpoint = store.get_checkpoint(run_id, entity, "detail_fetch") or {}
+        parquet_path = checkpoint.get("parquet_path")
+        if not parquet_path:
+            raise ValueError(f"Thiếu checkpoint detail_fetch cho {entity}/{run_id}")
     if not is_s3_uri(parquet_path):
-        raise ValueError("Thiếu MinIO URI 'parquet_path' hợp lệ (s3://...)")
+        raise ValueError(f"URI MinIO không hợp lệ cho {entity}/{run_id}")
 
-    active_storage = storage if storage is not None else build_storage(config)
     allow_zero = bool((extract_cfg.get("validation") or {}).get("allow_zero_records", True))
     manifest = load_validated_manifest(
-        active_storage, parquet_path, allow_zero_records=allow_zero, entity=entity, run_id=run_id
+        storage, parquet_path, allow_zero_records=allow_zero, entity=entity, run_id=run_id
     )
 
     load_logger = get_ingestion_logger("load")
 
-    if manifest.get("mode") == "full":
-        update_watermark = False
+    parsed_synced_date = None
+    if update_watermark and manifest.get("mode") != "full":
+        parsed_synced_date = parse_utc_date(synced_date)
+        if parsed_synced_date is None:
+            if checkpoint is None:
+                checkpoint = store.get_checkpoint(run_id, entity, "detail_fetch") or {}
+            parsed_synced_date = parse_utc_date(checkpoint.get("end_date"))
+        if parsed_synced_date is None:
+            raise ValueError("Thiếu 'synced_date' hoặc checkpoint Extract hợp lệ (YYYY-MM-DD UTC)")
 
-    def execute_load(active_conn):
-        store = StateStore(active_conn, metadata_schema=load_cfg["metadata_schema"])
-        parsed_synced_date = resolve_load_synced_date(
-            store, entity, run_id, synced_date, update_watermark
-        )
-
-        load_result = load_parquet_to_target(
-            conn=active_conn,
-            entity=entity,
-            parquet_path=parquet_path,
-            run_id=run_id,
-            load_config=load_cfg,
-            state_store=store,
-            synced_date=parsed_synced_date,
-            manifest=manifest,
-            logger=load_logger,
-            storage=active_storage,
-            allow_zero_records=allow_zero,
-            replace=replace,
-        )
-        return {
-            "entity": entity,
-            "run_id": run_id,
-            "records_loaded": int(load_result["records_loaded"]),
-            "skipped": bool(load_result["skipped"]),
-            "synced_date": (
-                None if parsed_synced_date is None else parsed_synced_date.isoformat()
-            ),
-            "watermark_updated": load_result["watermark_updated"],
-        }
-
-    if conn is None:
-        return run_transaction_with_retry(
-            execute_load,
-            retry_config=load_cfg.get("retry"),
-            logger=load_logger,
-        )
-
-    return execute_load(conn)
+    load_result = load_parquet_to_target(
+        conn=conn,
+        entity=entity,
+        parquet_path=parquet_path,
+        run_id=run_id,
+        load_config=load_cfg,
+        state_store=store,
+        synced_date=parsed_synced_date,
+        manifest=manifest,
+        logger=load_logger,
+        storage=storage,
+        replace=replace,
+    )
+    return {
+        "entity": entity,
+        "run_id": run_id,
+        "records_loaded": int(load_result["records_loaded"]),
+        "skipped": bool(load_result["skipped"]),
+        "synced_date": (
+            None if parsed_synced_date is None else parsed_synced_date.isoformat()
+        ),
+        "watermark_updated": load_result["watermark_updated"],
+    }

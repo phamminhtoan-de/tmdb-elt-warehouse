@@ -76,9 +76,6 @@ class PipelineLoggerAdapter(logging.LoggerAdapter):
         kwargs["extra"] = {"fields": {**self.extra, **kwargs.get("extra", {})}}
         return msg, kwargs
 
-    def with_stage(self, stage):
-        return PipelineLoggerAdapter(self.logger, {**self.extra, "stage": stage.upper()})
-
 
 class EventFilter(logging.Filter):
     def filter(self, record):

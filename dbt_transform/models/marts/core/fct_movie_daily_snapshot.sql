@@ -4,7 +4,7 @@
         unique_key=['movie_key', 'snapshot_date_key'],
         indexes=[{'columns': ['movie_key', 'snapshot_date_key'], 'unique': true}],
         incremental_strategy='merge',
-        post_hook="delete from {{ this }} where not exists (select 1 from {{ ref('dim_movie') }} d where d.movie_key = {{ this }}.movie_key)"
+        post_hook="{{ remove_stale_snapshots('movies', 'dim_movie', 'movie_id', 'movie_key') }}"
     )
 }}
 

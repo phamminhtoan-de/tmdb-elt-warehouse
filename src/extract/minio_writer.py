@@ -8,8 +8,8 @@ from typing import Any
 from urllib.parse import quote
 
 from src.logger import log_context, log_event
-from src.common.parquet import make_record, convert_records_to_parquet_bytes
-from src.common.validators import ExtractValidationError, validate_parquet_bytes
+from src.common.parquet import convert_records_to_parquet_bytes, make_record, validate_parquet_bytes
+from src.extract.api_client import ExtractValidationError
 
 
 def build_run_prefix(entity, run_id):
@@ -180,7 +180,7 @@ def write_detail_part(spec, batch, batch_index, object_key):
                 entity=spec.entity,
                 phase="detail_fetch",
                 status="IN_PROGRESS",
-                last_processed_id=max(batch),
+                last_processed_id=batch[-1],
                 parquet_path=spec.storage.build_uri(spec.run_prefix),
             )
 

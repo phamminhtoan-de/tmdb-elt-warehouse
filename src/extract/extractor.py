@@ -26,14 +26,8 @@ from src.extract.minio_writer import (
     write_success_manifest,
 )
 from src.logger import get_ingestion_logger, log_event
-from src.common.parquet import make_record
-from src.common.validators import (
-    ExtractValidationError,
-    load_validated_manifest,
-    validate_changes_page,
-    validate_genres_response,
-    validate_json_object,
-)
+from src.common.parquet import load_validated_manifest, make_record
+from src.extract.api_client import ExtractValidationError, validate_changes_page, validate_genres_response
 
 TMDB_MAX_CHANGES_WINDOW_DAYS = 14
 EXPORT_NAMES = {"movies": "movie", "tv": "tv_series", "people": "person"}
@@ -74,7 +68,6 @@ def parse_utc_date(value):
 
 
 def compute_date_window(
-    mode,
     last_synced_date,
     incremental_cfg,
     start_date_override=None,
@@ -91,7 +84,7 @@ def compute_date_window(
             )
         return explicit_start, end_date
 
-    if mode == "full" or last_synced_date is None:
+    if last_synced_date is None:
         backfill_days = int(incremental_cfg.get("initial_backfill_days", 1))
         start_date = end_date - timedelta(days=backfill_days - 1)
     else:
@@ -306,7 +299,6 @@ def fetch_changed_ids(
 
 def fetch_one_detail(
     api_client,
-    entity,
     detail_endpoint,
     item_id,
     append_to_response,
@@ -316,8 +308,7 @@ def fetch_one_detail(
     resp = api_client.get_json(endpoint, params=params, allow_404_soft_delete=True)
     if resp["not_found"]:
         return item_id, None, True
-    data = validate_json_object(resp["data"], endpoint)
-    return item_id, data, False
+    return item_id, resp["data"], False
 
 
 def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
@@ -380,7 +371,7 @@ def extract_full_refresh(ctx, entity_cfg, window_end_date, full=False):
     }
 
 
-def resolve_change_window(change_list_cp, mode, watermark_date, incremental_cfg,
+def resolve_change_window(change_list_cp, watermark_date, incremental_cfg,
                            start_date_override, end_date_override, run_date_utc):
     if (
         change_list_cp is not None
@@ -393,7 +384,6 @@ def resolve_change_window(change_list_cp, mode, watermark_date, incremental_cfg,
         end_date = parse_utc_date(change_list_cp.get("end_date"))
     else:
         start_date, end_date = compute_date_window(
-            mode=mode,
             last_synced_date=watermark_date,
             incremental_cfg=incremental_cfg,
             start_date_override=start_date_override,
@@ -409,7 +399,6 @@ def extract_incremental_changes(
     extract_cfg,
     run_date_utc,
     watermark_date,
-    mode,
     start_date_override,
     end_date_override,
     resume_cps,
@@ -420,7 +409,7 @@ def extract_incremental_changes(
 
     change_list_cp = (resume_cps or {}).get("change_list")
     start_date, end_date = resolve_change_window(
-        change_list_cp, mode, watermark_date, incremental_cfg,
+        change_list_cp, watermark_date, incremental_cfg,
         start_date_override, end_date_override, run_date_utc,
     )
     date_chunks = split_date_chunks(
@@ -430,7 +419,7 @@ def extract_incremental_changes(
     )
 
     log_event(ctx.logger, "RESUMED" if change_list_cp else "STARTED", entity=ctx.entity,
-              run_id=ctx.run_id, mode=mode, window=f"{start_date}..{end_date}", chunks=len(date_chunks))
+              run_id=ctx.run_id, mode="incremental", window=f"{start_date}..{end_date}", chunks=len(date_chunks))
 
     changed_ids, locked_batch_size = fetch_changed_ids(
         ctx=ctx,
@@ -450,7 +439,6 @@ def extract_incremental_changes(
         items=changed_ids,
         fetch_fn=lambda item_id: fetch_one_detail(
             ctx.api_client,
-            ctx.entity,
             detail_endpoint,
             item_id,
             append_to_response,
@@ -485,7 +473,7 @@ def extract_incremental_changes(
         )
 
     log_event(ctx.logger, "COMPLETED",
-              entity=ctx.entity, run_id=ctx.run_id, mode=mode, rows=total_count,
+              entity=ctx.entity, run_id=ctx.run_id, mode="incremental", rows=total_count,
               soft_deleted=soft_deleted_count, uri=run_uri)
     return {
         "parquet_path": run_uri,
@@ -516,6 +504,7 @@ def fetch_export_rows(entity, day, timeout):
 def freeze_ids(storage, prefix, entity, day, cfg, should_stop):
     size = int(cfg.get("checkpoint", {}).get("detail_batch_size", 100))
     page_size = size * 100
+    requested_day = day
     with closing(sqlite3.connect("")) as db:
         db.execute("PRAGMA temp_store=FILE")
         db.execute("CREATE TABLE ids (id INTEGER PRIMARY KEY, score REAL)")
@@ -540,7 +529,8 @@ def freeze_ids(storage, prefix, entity, day, cfg, should_stop):
             total += len(page)
         if not total:
             raise ExtractValidationError(f"Empty ID export for {entity}")
-        index = {"entity": entity, "date": day.isoformat(), "total": total,
+        index = {"entity": entity, "date": day.isoformat(), "requested_date": requested_day.isoformat(),
+                 "total": total,
                  "batch_size": size, "page_size": page_size}
         storage.put_json(prefix + "full_ids.json", index)
         return index
@@ -632,12 +622,16 @@ def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, s
     if not current and storage.exists(prefix + "_SUCCESS"):
         raise ValueError(f"Run ID đã tồn tại trên MinIO: {run_id}. Hãy chọn run_id mới.")
 
-    if current or (latest and not force):
-        previous = current or latest
+    previous = current or (latest if not force else None)
+    if previous:
         index_uri = previous["parquet_path"]
         index, page_prefix = read_full_ids_index(storage, index_uri, entity)
         start = previous["chunk_index"]
-    else:
+        # A completed slice can still have IDs left. Only rotate an exhausted export.
+        requested_day = date.fromisoformat(index.get("requested_date", index["date"]))
+        if not current and start == index["total"] and run_date > requested_day:
+            previous = None
+    if not previous:
         if should_stop():
             log_full_progress(logger, started, entity, run_id, "STOPPED", reason="stop_requested")
             return None, {"run_id": run_id, "load_ids": [], "stopped": True}
@@ -850,7 +844,7 @@ def extract_entity(
         )
     if strategy == "incremental" and mode == "full":
         def fetch(item_id):
-            return fetch_one_detail(api_client, entity, entity_cfg["detail_endpoint"],
+            return fetch_one_detail(api_client, entity_cfg["detail_endpoint"],
                                     item_id, entity_cfg.get("append_to_response"))
 
         workers = int(extract_cfg.get("api", {}).get("max_concurrency", 5))
@@ -867,7 +861,6 @@ def extract_entity(
             extract_cfg=extract_cfg,
             run_date_utc=normalized_run_date,
             watermark_date=watermark_date,
-            mode=mode,
             start_date_override=start_date_override,
             end_date_override=end_date_override,
             resume_cps=resume_cps,
