@@ -1,23 +1,6 @@
 CREATE SCHEMA IF NOT EXISTS {metadata};
 CREATE SCHEMA IF NOT EXISTS {bronze};
 
--- Drop legacy metadata objects and dbt helper ledger tables cleanly.
-DROP VIEW IF EXISTS {metadata}.v_entity_watermarks;
-DROP TABLE IF EXISTS {metadata}.pipeline_watermarks;
-DROP TABLE IF EXISTS {metadata}.pipeline_checkpoints;
-DROP TABLE IF EXISTS {metadata}.extract_batches;
-DROP TABLE IF EXISTS {metadata}.ingestion_batches;
-
-DO $$
-BEGIN
-    IF to_regnamespace('silver_int') IS NOT NULL THEN
-        DROP TABLE IF EXISTS silver_int.int_movies_latest_batches;
-        DROP TABLE IF EXISTS silver_int.int_movies_daily_dedup_batches;
-        DROP TABLE IF EXISTS silver_int.int_tv_latest_batches;
-        DROP TABLE IF EXISTS silver_int.int_tv_daily_dedup_batches;
-    END IF;
-END $$;
-
 CREATE TABLE IF NOT EXISTS {metadata}.batch_log (
     batch_id           TEXT PRIMARY KEY,
     run_id             TEXT NOT NULL,

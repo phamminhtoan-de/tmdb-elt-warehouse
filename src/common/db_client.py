@@ -202,29 +202,70 @@ def seed_legacy_bronze_batches(
             )
 
 
+def migrate_silver_ledgers(cur, metadata, archive):
+    for entity in ("movies", "tv"):
+        for suffix in ("latest", "daily_dedup"):
+            model = f"int_{entity}_{suffix}"
+            ledger = f"{model}_batches"
+            cur.execute("SELECT to_regclass(%s)", (f"silver_int.{ledger}",))
+            if cur.fetchone()[0] is None:
+                continue
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(archive))
+            cur.execute(sql.SQL("ALTER TABLE silver_int.{} SET SCHEMA {}").format(
+                sql.Identifier(ledger), archive
+            ))
+            cur.execute(sql.SQL("""
+                INSERT INTO {metadata}.transform_log (
+                    batch_id, model_name, source_layer, target_layer, source_loaded_at,
+                    status, started_at, finished_at
+                )
+                SELECT %s || ':' || batch_id, %s, 'silver_stg', 'silver_int', loaded_at,
+                       'SUCCESS', loaded_at, loaded_at
+                FROM {archive}.{ledger}
+            """).format(metadata=metadata, archive=archive, ledger=sql.Identifier(ledger)),
+                        (entity, model))
+
+
 def initialize_warehouse_schemas(
     conn,
     sql_path=SQL_INIT_PATH,
     target_schema="bronze",
     metadata_schema="metadata",
+    bucket_name="tmdb-raw",
 ):
     target_schema = validate_identifier(target_schema)
     metadata_schema = validate_identifier(metadata_schema)
     ddl_sql = Path(sql_path).read_text(encoding="utf-8")
 
-    query = sql.SQL(ddl_sql).format(
-        metadata=sql.Identifier(metadata_schema),
-        bronze=sql.Identifier(target_schema),
-    )
+    metadata = sql.Identifier(metadata_schema)
+    archive = sql.Identifier(f"{metadata_schema}_legacy")
+    query = sql.SQL(ddl_sql).format(metadata=metadata, bronze=sql.Identifier(target_schema))
 
     with conn:
         with conn.cursor() as cur:
+            # Serialize concurrent init tasks before checking which schema exists.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"init:{metadata_schema}",))
+            cur.execute("""
+                SELECT relname FROM pg_class
+                WHERE relnamespace = to_regnamespace(quote_ident(%s))
+                  AND relname IN ('batch_log', 'pipeline_watermarks', 'pipeline_checkpoints',
+                                  'extract_batches', 'ingestion_batches')
+            """, (metadata_schema,))
+            tables = {row[0] for row in cur.fetchall()}
+            legacy = tables - {"batch_log"}
+            if legacy and len(legacy) != 4:
+                raise RuntimeError(f"Thiếu bảng metadata cũ, dừng migration: {sorted(legacy)}")
             cur.execute(query)
-        seed_legacy_bronze_batches(
-            conn,
-            target_schema=target_schema,
-            metadata_schema=metadata_schema,
-        )
+            if legacy:
+                cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(archive))
+                migration = Path(sql_path).with_name("002_migrate_legacy_metadata.sql")
+                cur.execute(sql.SQL(migration.read_text(encoding="utf-8")).format(
+                    metadata=metadata, archive=archive, bucket=sql.Literal(bucket_name)
+                ))
+            if legacy or "batch_log" not in tables:
+                seed_legacy_bronze_batches(conn, target_schema, metadata_schema)
+            if metadata_schema == "metadata" and target_schema == "bronze":
+                migrate_silver_ledgers(cur, metadata, archive)
 
 
 def compute_entity_lock_key(pipeline_name, entity):

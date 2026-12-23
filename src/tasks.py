@@ -86,6 +86,7 @@ def initialize_database_task(*, conn, config, storage):
         sql_path=SQL_INIT_PATH,
         target_schema=load_cfg["target_schema"],
         metadata_schema=load_cfg["metadata_schema"],
+        bucket_name=storage.bucket,
     )
     storage.ensure_bucket(retention_days=storage_cfg.get("retention_days"))
     return {
