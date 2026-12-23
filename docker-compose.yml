@@ -71,7 +71,12 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./dags:/opt/airflow/dags:ro
-      - ./src/config/ingestion.yaml:/opt/tmdb/src/config/ingestion.yaml:ro
+      - ./src:/opt/tmdb/src:ro
+      - ./dbt_transform/models:/opt/tmdb/dbt_transform/models:ro
+      - ./dbt_transform/macros:/opt/tmdb/dbt_transform/macros:ro
+      - ./dbt_transform/tests:/opt/tmdb/dbt_transform/tests:ro
+      - ./dbt_transform/dbt_project.yml:/opt/tmdb/dbt_transform/dbt_project.yml:ro
+      - ./dbt_transform/profiles.yml:/opt/tmdb/dbt_transform/profiles.yml:ro
       - ./logs:/opt/tmdb/logs
       - airflow_logs:/opt/airflow/logs
     depends_on:
