@@ -24,7 +24,7 @@ STATUS_COLORS = {
     "COMPLETED": 32, "PASS": 32, "PROCEED": 32,
     "FAILED": 31, "FAIL": 31, "ERROR": 31,
     "SKIPPED": 90,
-    "STOPPED": 33, "BUSY": 33, "WARN": 33, "WARNING": 33,
+    "STOPPED": 33, "BUSY": 33, "WARN": 33, "WARNING": 33, "SWITCHED": 33,
     "QUARANTINE": 33, "SAMPLE": 33,
 }
 INGESTION_LOGGER_NAME = "ingestion"
@@ -212,7 +212,7 @@ def render_event(data, *, color=False, airflow=False, merged=False):
             parts.append(f"Retry {data['attempt']}/{data['max_retries']}")
             parts.append(f"wait={data['wait_s']:g}s")
         for key in ("phase", "reason", "target", "files", "file", "rows", "rows_loaded", "batches", "object",
-                    "endpoint", "retries", "chunks", "unique_ids", "window", "deleted", "timeout_s",
+                    "endpoint", "retries", "chunks", "unique_ids", "window", "from_date", "deleted", "timeout_s",
                     "layer", "test", "rule", "dimension", "columns", "col", "severity", "failures",
                     "invocation_id", "result_id", "failure_id", "value_type", "quarantine", "target_schema", "metadata_schema",
                     "bucket", "next", "stop_after", "failed_task", "map_index"):
