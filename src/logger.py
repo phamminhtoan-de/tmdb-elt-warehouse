@@ -19,6 +19,13 @@ from src.config.settings import LOG_DIR
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
+STATUS_COLORS = {
+    "COMPLETED": 32, "PASS": 32, "PROCEED": 32,
+    "FAILED": 31, "FAIL": 31, "ERROR": 31,
+    "SKIPPED": 90,
+    "STOPPED": 33, "BUSY": 33, "WARN": 33, "WARNING": 33,
+    "QUARANTINE": 33, "SAMPLE": 33,
+}
 INGESTION_LOGGER_NAME = "ingestion"
 INGESTION_LOG_FILENAME = "ingestion.log"
 ICT = timezone(timedelta(hours=7))
@@ -141,20 +148,36 @@ def render_event(data, *, color=False, airflow=False, merged=False):
                       paint(f"{level:<5}", {"INFO": 32, "WARN": 33, "DEBUG": 90}.get(level, 31)),
                       paint(f"{origin:<7}", 34 if origin == "AIRFLOW" else 35)])
     parts.append(paint(f"{stage:<8}", 36))
-    if stage == "PIPELINE" and event in {"pipeline_started", "pipeline_ended"}:
-        parts.extend(["START" if event == "pipeline_started" else "END  ",
-                      data["pipeline"] if event == "pipeline_started" else
-                      paint(status, {"SUCCESS": 32, "FAILED": 31}.get(status, 33))])
+    if stage == "PIPELINE" and event in {"pipeline_started", "plan_built"}:
+        if event == "pipeline_started":
+            parts.extend(["START", data["pipeline"]])
+        else:
+            parts.append(status)
+        for key in ("source", "mode", "entities", "stop_after"):
+            if data.get(key) is not None:
+                parts.append(f"{key}={data[key]}")
+    elif stage == "PIPELINE" and event == "pipeline_ended":
+        parts.extend(["END  ", paint(status, {"SUCCESS": 32, "FAILED": 31}.get(status, 33))])
     elif stage == "SUMMARY" and "command" in data:
         parts.append(data["command"])
-        if data.get("entity"):
-            parts.append(data["entity"])
+        subject = data.get("entity") or data.get("model")
+        if subject:
+            parts.append(subject)
+        if status:
+            parts.append(paint(status, {"SUCCESS": 32, "COMPLETED": 32, "FAILED": 31}.get(status, 33)))
+        for key in ("phase", "exit_code", "error_type", "invocation_id"):
+            if data.get(key) is not None:
+                parts.append(f"{key}={data[key]}")
+        if data.get("raw_lines"):
+            parts.append(f"raw_lines={data['raw_lines']:,}")
         for key in ("completed", "stopped", "partial", "skipped", "busy", "failed",
-                    "unstarted", "matched", "planned", "rows_loaded", "processed_in_run", "remaining"):
-            if data.get(key) or (key in data and key in (
-                "completed", "failed", "rows_loaded", "remaining", "processed_in_run", "matched", "planned"
-            )):
-                parts.append(f"{key}={data[key]:,}")
+                    "unstarted", "matched", "planned", "rows_loaded", "processed_in_run", "remaining",
+                    "tests", "passed", "warned", "rows"):
+            if key not in data or (key == "rows" and data[key] is None):
+                continue
+            if key in ("stopped", "partial", "skipped", "busy", "unstarted") and not data[key]:
+                continue
+            parts.append(f"{key}={data[key]:,}")
     elif stage == "CONFIG" and "command" in data and "entities" in data:
         parts.extend([data["command"], f"entities={data['entities']}"])
         if data.get("mode"):
@@ -162,14 +185,15 @@ def render_event(data, *, color=False, airflow=False, merged=False):
     else:
         if data.get("entity"):
             parts.append(paint(f"{data['entity']:<12}", 1))
+        elif data.get("model"):
+            parts.append(paint(f"{data['model']:<24}", 1))
         if data.get("batch") is not None:
             if data.get("total_batches") is not None:
                 parts.append(f"Batch {data['batch']:02d}/{data['total_batches']:02d}")
             else:
                 parts.append(f"Batch {data['batch']:03d}")
         if status and event != "batch_processed":
-            parts.append(paint(status, {"COMPLETED": 32, "FAILED": 31, "SKIPPED": 90,
-                                        "STOPPED": 33, "BUSY": 33}.get(status, 36)))
+            parts.append(paint(status, STATUS_COLORS.get(status, 36)))
         elif not status:
             parts.append(event)
         if "processed" in data and "total" in data and "percent" in data:
@@ -182,18 +206,27 @@ def render_event(data, *, color=False, airflow=False, merged=False):
             parts.append(f"Retry {data['attempt']}/{data['max_retries']}")
             parts.append(f"wait={data['wait_s']:g}s")
         for key in ("phase", "reason", "target", "files", "file", "rows", "rows_loaded", "batches", "object",
-                    "endpoint", "retries", "chunks", "unique_ids", "window", "deleted", "timeout_s"):
-            if key in data:
-                if key in ("rows", "rows_loaded"):
-                    unit = "row" if data[key] == 1 else "rows"
-                    parts.append(f"{data[key]:,} {unit}")
-                else:
-                    parts.append(f"{key}={data[key]}")
+                    "endpoint", "retries", "chunks", "unique_ids", "window", "deleted", "timeout_s",
+                    "layer", "test", "rule", "dimension", "columns", "col", "severity", "failures",
+                    "invocation_id", "result_id", "failure_id", "value_type", "quarantine", "target_schema", "metadata_schema",
+                    "bucket", "next", "stop_after", "failed_task", "map_index"):
+            value = data.get(key)
+            if value is None:
+                continue
+            if key in ("rows", "rows_loaded"):
+                unit = "row" if value == 1 else "rows"
+                parts.append(f"{value:,} {unit}")
+            else:
+                parts.append(f"{key}={value}")
         if data.get("error_type"):
             parts.append(data["error_type"])
-        if data.get("error_message"):
+        if data.get("error_message") and event != "task_failed":
             parts.append(data["error_message"].splitlines()[0][:180])
-    if data.get("run_short") and (merged or stage == "PIPELINE" or (airflow and stage == "CONFIG") or level == "ERROR"):
+    if data.get("run_short") and (
+        merged or stage == "PIPELINE" or (airflow and stage == "CONFIG")
+        or (airflow and stage in ("SILVER", "GOLD", "DBT") and status == "STARTED")
+        or level == "ERROR"
+    ):
         parts.append(paint("run=" + data["run_short"], "38;5;208"))
     if "duration_s" in data:
         parts.append(duration(data["duration_s"]))
