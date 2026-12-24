@@ -12,7 +12,7 @@ from src.common.parquet_io import (
 from src.extract.api_client import ExtractValidationError
 from src.load.load_bronze import load_parquet_to_target
 from src.load.state_store import StateStore
-from src.tasks import run_load_task
+from src.tasks import run_extract_task, run_load_task
 from src.config.settings import (
     REQUIRED_ENTITIES, load_ingestion_config, validate_extract_config, validate_required_entities,
 )
@@ -384,6 +384,7 @@ class TestExtract(unittest.TestCase):
         store.get_checkpoint("r1", "movies", "detail_fetch")
         store.get_latest_full_checkpoint("movies")
         store.get_pending_full_runs("movies", "s3://tmdb-raw/movies/run_id=r1/full_ids.json")
+        store.get_latest_bronze_load_date("movie_genres")
         store.init_file_logs("r1", "movies", "tmdb-raw", [(1, "movies/run_id=r1/part-00001.parquet")])
         store.get_file_logs("r1", "movies")
         store.upsert_file_log("r1", "movies", "tmdb-raw", 1, "p", "EXTRACTED", row_count=5, file_size_bytes=123)
@@ -407,3 +408,116 @@ class TestExtract(unittest.TestCase):
             self.assertNotIn(forbidden, joined)
         for required in ("batch_log", "file_log", "transform_log"):
             self.assertIn(required, joined)
+
+    def test_completed_full_auto_switches_to_incremental_unless_forced(self):
+        cfg = load_ingestion_config()
+        cfg["extract"]["checkpoint"]["detail_batch_size"] = 2
+        cfg["extract"]["api"]["max_concurrency"] = 1
+        cfg["extract"]["incremental"]["lookback_days"] = 0
+        storage = FakeMinioStorage()
+        store = InMemoryStateStore()
+        api = FakeApiClient(changed_ids=[550, 551])
+
+        with patch("src.extract.extract_tmdb.fetch_export_rows", return_value=[(10, 5), (20, 4)]):
+            first = extract_entity("movies", "full_done", "2026-12-23", cfg, api, store, None, "full", storage)
+        self.assertFalse(first["stopped"])
+        self.assertEqual(first["remaining_ids_count"], 0)
+        store.upsert_bronze_transform_status("full_done", "movies", "SUCCESS", input_records=2, output_records=2, inserted_records=2)
+
+        conn = MagicMock()
+        with (
+            patch("src.tasks.StateStore", return_value=store),
+            patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=AssertionError("should not re-download export")),
+        ):
+            res = run_extract_task(
+                "movies", "inc_day2", "2026-12-24", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=False,
+            )
+        self.assertEqual(res["effective_mode"], "incremental")
+        self.assertEqual((res["window_start_date"], res["window_end_date"]), ("2026-12-23", "2026-12-24"))
+        self.assertNotEqual(storage.get_json("movies/run_id=inc_day2/_SUCCESS").get("mode"), "full")
+
+        # Retrying the same run_id under mode=full must reuse incremental checkpoint cleanly.
+        with (
+            patch("src.tasks.StateStore", return_value=store),
+            patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=AssertionError("should not re-download export")),
+        ):
+            reused = run_extract_task(
+                "movies", "inc_day2", "2026-12-24", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=False,
+            )
+        self.assertEqual(reused["effective_mode"], "incremental")
+        self.assertEqual((reused["window_start_date"], reused["window_end_date"]), ("2026-12-23", "2026-12-24"))
+
+        # Watermark advances on day 3 after bronze load marks inc_day2 applied.
+        store.update_watermark("movies", date(2026, 12, 24), "inc_day2")
+        with (
+            patch("src.tasks.StateStore", return_value=store),
+            patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=AssertionError("should not re-download export")),
+        ):
+            day3 = run_extract_task(
+                "movies", "inc_day3", "2026-12-25", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=False,
+            )
+        self.assertEqual(day3["effective_mode"], "incremental")
+        self.assertEqual((day3["window_start_date"], day3["window_end_date"]), ("2026-12-24", "2026-12-25"))
+
+        # Calling extract_entity directly with mode=full also auto-switches.
+        with patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=AssertionError("should not re-download export")):
+            direct = extract_entity(
+                "movies", "inc_direct", "2026-12-26", cfg, api, store, None, "full", storage, force=False
+            )
+        self.assertEqual(direct["effective_mode"], "incremental")
+        self.assertEqual(direct["window_start_date"].isoformat(), "2026-12-24")
+        self.assertEqual(direct["window_end_date"].isoformat(), "2026-12-26")
+
+        # force=True still downloads a fresh Daily ID Export and starts full from offset 0.
+        with (
+            patch("src.tasks.StateStore", return_value=store),
+            patch("src.extract.extract_tmdb.fetch_export_rows", return_value=[(100, 9), (200, 8)]) as export_mock,
+        ):
+            forced = run_extract_task(
+                "movies", "forced_full", "2026-12-26", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=True,
+            )
+        export_mock.assert_called_once()
+        self.assertNotIn("effective_mode", forced)
+        self.assertEqual(forced["record_count"], 2)
+
+    def test_movie_genres_switches_to_incremental_after_bronze_load(self):
+        cfg = load_ingestion_config()
+        storage = FakeMinioStorage()
+        store = InMemoryStateStore()
+        api = FakeApiClient()
+        conn = MagicMock()
+
+        with patch("src.tasks.StateStore", return_value=store):
+            first = run_extract_task(
+                "movie_genres", "mg_full_1", "2026-12-23", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=False,
+            )
+        self.assertNotIn("effective_mode", first)
+        self.assertEqual(storage.get_json("movie_genres/run_id=mg_full_1/_SUCCESS").get("mode"), "full")
+        self.assertEqual(store.get_batch("mg_full_1", "movie_genres")["extract_mode"], "full")
+
+        store.upsert_bronze_transform_status(
+            "mg_full_1", "movie_genres", "SUCCESS",
+            input_records=1, output_records=1, inserted_records=1,
+        )
+
+        with patch("src.tasks.StateStore", return_value=store):
+            switched = run_extract_task(
+                "movie_genres", "mg_day2", "2026-12-24", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=False,
+            )
+        self.assertEqual(switched["effective_mode"], "incremental")
+        self.assertNotEqual(storage.get_json("movie_genres/run_id=mg_day2/_SUCCESS").get("mode"), "full")
+        self.assertEqual(store.get_batch("mg_day2", "movie_genres")["extract_mode"], "incremental")
+
+        with patch("src.tasks.StateStore", return_value=store):
+            forced = run_extract_task(
+                "movie_genres", "mg_forced", "2026-12-24", mode="full",
+                api_client=api, conn=conn, config=cfg, storage=storage, force=True,
+            )
+        self.assertNotIn("effective_mode", forced)
+        self.assertEqual(storage.get_json("movie_genres/run_id=mg_forced/_SUCCESS").get("mode"), "full")

@@ -326,6 +326,21 @@ class InMemoryStateStore:
             rows.append((full_cp.get("chunk_index", full_cp.get("offset", 0)), row["run_id"]))
         return [run_id for _, run_id in sorted(rows)]
 
+    def get_latest_bronze_load_date(self, entity):
+        model_name = bronze_model_name(entity)
+        dates = []
+        for batch_id, row in self.batches.items():
+            if row["entity_name"] != entity:
+                continue
+            tr = self.transforms.get((batch_id, model_name, "bronze"))
+            if not tr or tr.get("status") != "SUCCESS":
+                continue
+            stamp = row.get("watermark_end") or row.get("finished_at") or tr.get("source_loaded_at")
+            parsed = to_utc_date(stamp)
+            if parsed is not None:
+                dates.append(parsed)
+        return max(dates) if dates else None
+
     def reset_run(self, run_id, entity):
         batch_id = make_batch_id(entity, run_id)
         self.batches.pop(batch_id, None)
