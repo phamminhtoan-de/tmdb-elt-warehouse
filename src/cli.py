@@ -108,6 +108,7 @@ def legacy_event(line, origin):
 
 
 def _iter_events(stream, origin, remaining):
+    invalid = 0
     while remaining > 0:
         raw = stream.readline(remaining)
         if not raw.endswith(b"\n"):
@@ -119,10 +120,14 @@ def _iter_events(stream, origin, remaining):
             try:
                 data = json.loads(line) if line.startswith("{") else legacy_event(line, origin)
             except ValueError:
-                continue
+                data = None
             if isinstance(data, dict) and all(isinstance(data.get(k), str)
                                               for k in ("timestamp", "level", "stage", "origin", "event")):
                 yield data
+            else:
+                invalid += 1
+    if invalid:
+        print(f"Cảnh báo {origin}: bỏ qua {invalid} dòng log sai định dạng.", file=sys.stderr)
 
 
 def read_events(path, position, origin, *, matches=None, tail=None):
@@ -147,7 +152,7 @@ def read_events(path, position, origin, *, matches=None, tail=None):
                 else:
                     heappushpop(events, item)
             position = (stat.st_ino, stream.tell())
-    except (FileNotFoundError, PermissionError):
+    except FileNotFoundError:
         return position, []
     if tail is not None:
         events = [data for _, _, data in sorted(events)]
@@ -158,6 +163,7 @@ def view_logs(args):
     cli_dir = Path(os.getenv("TMDB_LOG_DIR") or LOG_DIR / "cli")
     paths = {LOG_DIR / INGESTION_LOG_FILENAME: "AIRFLOW", cli_dir / INGESTION_LOG_FILENAME: "CLI"}
     positions = dict.fromkeys(paths, (None, 0))
+    denied = set()
     entities = split_csv(args.entity)
 
     def matches(data):
@@ -180,17 +186,29 @@ def view_logs(args):
     while True:
         rows = []
         for path, origin in paths.items():
-            positions[path], events = read_events(path, positions[path], origin, matches=matches, tail=tail)
+            try:
+                positions[path], events = read_events(path, positions[path], origin, matches=matches, tail=tail)
+            except PermissionError:
+                if path not in denied:
+                    print(f"Cảnh báo {origin}: không có quyền đọc {path}.", file=sys.stderr)
+                    denied.add(path)
+                continue
+            denied.discard(path)
             rows.extend(events)
         rows.sort(key=lambda row: row["timestamp"])
         if tail is not None:
             rows = rows[-tail:] if tail else []
             tail = None
+        invalid = 0
         for row in rows:
             try:
-                print(render_event(row, color=color, merged=True), flush=True)
-            except (KeyError, ValueError, TypeError):
+                line = render_event(row, color=color, merged=True)
+            except (KeyError, ValueError, TypeError, ZeroDivisionError, OverflowError):
+                invalid += 1
                 continue
+            print(line, flush=True)
+        if invalid:
+            print(f"Cảnh báo: không thể hiển thị {invalid} dòng log.", file=sys.stderr)
         if not args.follow:
             return
         time.sleep(0.5)
