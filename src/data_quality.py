@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -13,27 +14,16 @@ from uuid import UUID
 
 from psycopg2 import sql
 
+from src.logger import get_ingestion_logger, log_event
+
 SAMPLE_LIMIT = 5
-MAX_VALUE_LEN = 200
-
-
-def _format_value(value, max_len=MAX_VALUE_LEN):
-    if value is None:
-        return "NULL"
-    if isinstance(value, (dict, list)):
-        text = json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
-    else:
-        text = str(value)
-    if len(text) > max_len:
-        return text[: max_len - 3] + "..."
-    return text
 
 
 def print_failure_summary(conn, invocation_id, sample_limit=SAMPLE_LIMIT):
     with conn.cursor() as cur:
         cur.execute("""
             SELECT result_id, model_name, test_name, dimension, column_names,
-                   severity, status, failure_count, failure_path, error_message
+                   severity, status, failure_count, failure_path
             FROM metadata.data_quality_results
             WHERE invocation_id = %s AND failure_count > 0
             ORDER BY result_id
@@ -41,35 +31,48 @@ def print_failure_summary(conn, invocation_id, sample_limit=SAMPLE_LIMIT):
         results = cur.fetchall()
         if not results:
             return
-        lines = ["=== DATA QUALITY FAILURE SUMMARY ==="]
+        dq_log = get_ingestion_logger("dq")
         for (
             result_id, model_name, test_name, dimension, column_names,
-            severity, status, failure_count, failure_path, error_message,
+            severity, status, failure_count, failure_path,
         ) in results:
             columns = ", ".join(column_names) if column_names else "(none)"
-            lines.append(f"[{status} | {severity}] model={model_name or 'singular'} | test={test_name}")
-            lines.append(f"  columns: {columns} | dimension: {dimension or '(none)'} | failures: {failure_count}")
-            if error_message:
-                lines.append(f"  message: {error_message}")
-            if failure_path:
-                lines.append(f"  quarantine: {failure_path}")
+            level = logging.WARNING if status == "WARN" else logging.ERROR
+            log_event(
+                dq_log,
+                status,
+                event="dq_failure",
+                model=model_name or "singular",
+                test=test_name,
+                dimension=dimension or "(none)",
+                columns=columns,
+                severity=severity,
+                failures=failure_count,
+                quarantine=failure_path,
+                invocation_id=invocation_id,
+                result_id=result_id,
+                level=level,
+            )
             cur.execute("""
-                SELECT column_name, invalid_value, expected_value, record_key
+                SELECT failure_id, column_name, jsonb_typeof(invalid_value)
                 FROM metadata.data_quality_failures
                 WHERE result_id = %s
                 ORDER BY failure_id
                 LIMIT %s
             """, (result_id, sample_limit))
-            samples = cur.fetchall()
-            if samples:
-                lines.append(f"  samples ({len(samples)}/{failure_count}):")
-                for col, invalid, expected, key in samples:
-                    lines.append(
-                        f"    - column={col or '(none)'} | invalid={_format_value(invalid)} "
-                        f"| expected={_format_value(expected)} | key={_format_value(key)}"
-                    )
-        lines.append("====================================")
-    print("\n".join(lines), flush=True)
+            for failure_id, col, value_type in cur.fetchall():
+                log_event(
+                    dq_log,
+                    "SAMPLE",
+                    event="dq_sample",
+                    model=model_name or "singular",
+                    test=test_name,
+                    col=col or "(none)",
+                    failure_id=failure_id,
+                    result_id=result_id,
+                    value_type=value_type or "NULL",
+                    level=logging.INFO,
+                )
 
 
 def failure_key(model, day, invocation, rule):
@@ -116,10 +119,21 @@ def archive_result(conn, storage, result_id):
             storage.client.fput_object(storage.bucket, key, str(path), content_type="application/vnd.apache.parquet")
             if storage.client.stat_object(storage.bucket, key).size != path.stat().st_size:
                 raise RuntimeError(f"Quarantine size mismatch for {key}")
+        uri = storage.build_uri(key)
         cur.execute("UPDATE metadata.data_quality_results SET failure_path = %s WHERE result_id = %s",
-                    (storage.build_uri(key), result_id))
+                    (uri, result_id))
         cur.execute(sql.SQL("DROP TABLE {}").format(relation))
-        print(f"Archived {actual} violations for result {result_id} at {key}", flush=True)
+    log_event(
+        get_ingestion_logger("dq"),
+        "QUARANTINE",
+        event="dq_quarantined",
+        model=model or "singular",
+        rule=rule,
+        failures=actual,
+        object=uri,
+        invocation_id=str(invocation),
+        result_id=result_id,
+    )
 
 
 def archive_invocation(invocation):
