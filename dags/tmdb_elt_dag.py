@@ -1,4 +1,5 @@
 from datetime import timedelta
+from functools import partial
 import logging
 
 import pendulum
@@ -10,6 +11,7 @@ from src.runner import VALID_MODES, build_bronze_inputs, build_plan
 
 
 PIPELINE_PYTHON = "/opt/venvs/pipeline/bin/python"
+PIPELINE_DBT = "/opt/venvs/pipeline/bin/dbt"
 INGESTION_POOL = "tmdb_ingestion"
 
 INIT_TIMEOUT = timedelta(minutes=10)
@@ -50,22 +52,39 @@ def _task_log_fields(ti):
     }
 
 
-def build_dbt_command(select, target_name, indirect_selection="cautious"):
-    return (
-        f"{PIPELINE_PYTHON} -m src.data_quality build "
-        "--project-dir /opt/tmdb/dbt_transform "
-        "--profiles-dir /opt/tmdb/dbt_transform "
-        f"--target-path /tmp/dbt_target/{target_name} "
-        f"--log-path /tmp/dbt_logs/{target_name} "
-        f"--indirect-selection {indirect_selection} "
-        f"{select}"
-    )
+def dbt_model_task(model_name, *, stage, layer, indirect_selection="cautious"):
+    @task(task_id=model_name, execution_timeout=DBT_TIMEOUT, max_active_tis_per_dag=1)
+    def run(ti=None):
+        from src.data_quality import ArchiveFailure, DataQualityFailure, run_dbt_command
+        from src.logger import airflow_context
 
-
-def dbt_model_task(model_name, indirect_selection="cautious"):
-    @task.bash(task_id=model_name, execution_timeout=DBT_TIMEOUT, max_active_tis_per_dag=1)
-    def run():
-        return build_dbt_command(f"--select {model_name}", model_name, indirect_selection)
+        meta = _task_log_fields(ti)
+        airflow_env = {f"AIRFLOW_CTX_{key.upper()}": str(value) for key, value in meta.items()}
+        flags = [
+            "--project-dir", "/opt/tmdb/dbt_transform",
+            "--profiles-dir", "/opt/tmdb/dbt_transform",
+            "--log-path", f"/tmp/dbt_logs/{model_name}",
+            "--indirect-selection", indirect_selection,
+            "--select", model_name,
+        ]
+        try:
+            with airflow_context(meta):
+                code = run_dbt_command(
+                    "build",
+                    target_path=f"/tmp/dbt_target/{model_name}",
+                    flags=flags,
+                    dbt_bin=PIPELINE_DBT,
+                    model_name=model_name,
+                    stage=stage,
+                    layer=layer,
+                    extra_env=airflow_env,
+                    archive_python=PIPELINE_PYTHON,
+                    raise_on_test_failure=True,
+                )
+        except (DataQualityFailure, ArchiveFailure) as exc:
+            raise AirflowFailException(str(exc)) from None
+        if code != 0:
+            raise RuntimeError(f"dbt build failed for {model_name} (exit code {code})")
 
     return run()
 
@@ -121,19 +140,20 @@ def build_silver_layer():
             tooltip="4 bảng staging làm sạch dữ liệu JSONB từ bronze",
         ) as silver_staging:
             for model in STAGING_MODELS:
-                dbt_model_task(model)
+                dbt_model_task(model, stage="SILVER", layer="silver_stg")
 
         with TaskGroup(
             group_id="silver_intermediate",
             tooltip="7 bảng intermediate dedup, tách mảng cast/genre và hợp nhất people",
         ) as silver_intermediate:
-            int_movies_latest = dbt_model_task("int_movies_latest")
-            int_movies_daily_dedup = dbt_model_task("int_movies_daily_dedup")
-            int_movie_cast_exploded = dbt_model_task("int_movie_cast_exploded")
-            int_movie_genres_exploded = dbt_model_task("int_movie_genres_exploded")
-            int_people_unified = dbt_model_task("int_people_unified")
-            int_tv_latest = dbt_model_task("int_tv_latest")
-            int_tv_daily_dedup = dbt_model_task("int_tv_daily_dedup")
+            intermediate = partial(dbt_model_task, stage="SILVER", layer="silver_int")
+            int_movies_latest = intermediate("int_movies_latest")
+            int_movies_daily_dedup = intermediate("int_movies_daily_dedup")
+            int_movie_cast_exploded = intermediate("int_movie_cast_exploded")
+            int_movie_genres_exploded = intermediate("int_movie_genres_exploded")
+            int_people_unified = intermediate("int_people_unified")
+            int_tv_latest = intermediate("int_tv_latest")
+            int_tv_daily_dedup = intermediate("int_tv_daily_dedup")
 
             int_movies_latest >> [
                 int_movies_daily_dedup,
@@ -156,20 +176,12 @@ def build_gold_layer():
             group_id="gold_core",
             tooltip="Star Schema 9 bảng (5 dim, 2 fact snapshot, 2 bridge)",
         ) as gold_core:
-            dims = {name: dbt_model_task(name, indirect_selection="cautious") for name in DIM_MODELS}
-
-            fct_movie_daily_snapshot = dbt_model_task(
-                "fct_movie_daily_snapshot", indirect_selection="eager"
-            )
-            fct_tv_daily_snapshot = dbt_model_task(
-                "fct_tv_daily_snapshot", indirect_selection="eager"
-            )
-            bridge_movie_genre = dbt_model_task(
-                "bridge_movie_genre", indirect_selection="eager"
-            )
-            bridge_movie_cast = dbt_model_task(
-                "bridge_movie_cast", indirect_selection="eager"
-            )
+            core = partial(dbt_model_task, stage="GOLD", layer="gold_core")
+            dims = {name: core(name) for name in DIM_MODELS}
+            fct_movie_daily_snapshot = core("fct_movie_daily_snapshot", indirect_selection="eager")
+            fct_tv_daily_snapshot = core("fct_tv_daily_snapshot", indirect_selection="eager")
+            bridge_movie_genre = core("bridge_movie_genre", indirect_selection="eager")
+            bridge_movie_cast = core("bridge_movie_cast", indirect_selection="eager")
 
             [dims["dim_date"], dims["dim_movie"]] >> fct_movie_daily_snapshot
             [dims["dim_date"], dims["dim_tv"]] >> fct_tv_daily_snapshot
@@ -181,7 +193,7 @@ def build_gold_layer():
             tooltip="7 bảng OBT báo cáo phân tích (mart_*_analytics)",
         ) as gold_analytics:
             for model in ANALYTICS_MODELS:
-                dbt_model_task(model)
+                dbt_model_task(model, stage="GOLD", layer="gold_analytics")
 
         gold_core >> gold_analytics
     return gold_layer
