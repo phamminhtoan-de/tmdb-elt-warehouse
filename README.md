@@ -126,7 +126,7 @@ tmdb_elt_warehouse/
 2. Fetch chi tiết theo từng batch và ghi `part-*.parquet` lên MinIO.
 3. Phiên dừng khi đạt giới hạn số batch hoặc thời gian đã đặt, khi CLI nhận `SIGINT`/`SIGTERM` hoặc khi Airflow Variable `tmdb_extract_stop=true`.
 4. Pipeline hoàn tất batch hiện tại, ghi `_SUCCESS` cho phần đã tải, cập nhật checkpoint và chuyển sang nạp `bronze` → `silver` → `gold`.
-5. Với `force=false`, phiên mới tiếp tục danh sách còn dở kể cả khi đã sang ngày khác. Khi đã xử lý hết, một `run_id` mới có ngày UTC sau ngày yêu cầu danh sách sẽ tải lại export. Chạy lại cùng `run_id` vẫn dùng checkpoint. Với `force=true`, DAG khởi tạo danh sách mới.
+5. Với `force=false`, phiên mới tiếp tục danh sách còn dở kể cả khi đã sang ngày khác. Khi một entity đã xử lý hết 100% danh sách export (`movies`, `tv`, `people`) hoặc `movie_genres` đã nạp xong tầng Bronze, các phiên `mode=full` tiếp theo với `force=false` sẽ tự động chuyển riêng entity đó sang chế độ `incremental` (`movies`/`tv`/`people` gọi `/changes` từ ngày export hoặc mốc watermark mới nhất; `movie_genres` vẫn làm mới qua `/genre/movie/list` do TMDB không có endpoint changes) và cập nhật watermark sau khi nạp Bronze. Chạy lại cùng `run_id` vẫn dùng checkpoint. Với `force=true`, DAG tải danh sách export mới và chạy lại `full` từ đầu.
 
 ### 6.3. Nạp lại từ MinIO (`source=parquet`)
 1. `scan_minio` liệt kê các thư mục có `_SUCCESS` theo phạm vi `scope` (`pending_only`, `specific_runs`, `date_range`, `all`).
