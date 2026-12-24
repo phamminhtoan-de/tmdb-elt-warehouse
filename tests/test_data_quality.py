@@ -1,4 +1,6 @@
+import io
 import json
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -63,3 +65,91 @@ class TestDataQuality(unittest.TestCase):
         conn.cursor.return_value.__enter__.return_value.fetchone.return_value = None
         dq.archive_result(conn, storage, 7)
         storage.client.fput_object.assert_not_called()
+
+    def test_print_failure_summary_formats_details_and_truncates(self):
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        long_value = "x" * 250
+        cur.fetchall.side_effect = [
+            [(
+                448,
+                "fct_tv_daily_snapshot",
+                "relationships_first_air_date_key",
+                "Referential integrity",
+                ["first_air_date_key"],
+                "ERROR",
+                "FAIL",
+                2,
+                "s3://tmdb-raw/quarantine/failures.parquet",
+                "Got 2 results, configured to fail if != 0",
+            )],
+            [
+                ("first_air_date_key", 20430822, "ref('dim_date').date_key", {"tv_key": "abc", "date": 20261224}),
+                ("first_air_date_key", None, long_value, None),
+            ],
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            dq.print_failure_summary(conn, "5b6be8bd-9848-4f53-b26a-904a1ffac86b")
+        out = buf.getvalue()
+        self.assertIn("=== DATA QUALITY FAILURE SUMMARY ===", out)
+        self.assertIn("[FAIL | ERROR] model=fct_tv_daily_snapshot | test=relationships_first_air_date_key", out)
+        self.assertIn("columns: first_air_date_key | dimension: Referential integrity | failures: 2", out)
+        self.assertIn("message: Got 2 results, configured to fail if != 0", out)
+        self.assertIn("quarantine: s3://tmdb-raw/quarantine/failures.parquet", out)
+        self.assertIn("samples (2/2):", out)
+        self.assertIn("invalid=20430822", out)
+        self.assertIn("expected=ref('dim_date').date_key", out)
+        self.assertIn('key={"tv_key": "abc", "date": 20261224}', out)
+        self.assertIn("invalid=NULL", out)
+        self.assertIn(f"expected={'x' * 197}...", out)
+        self.assertIn("key=NULL", out)
+        self.assertIn("====================================", out)
+
+    def test_print_failure_summary_handles_empty_and_missing_metadata(self):
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchall.return_value = []
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            dq.print_failure_summary(conn, "5b6be8bd-9848-4f53-b26a-904a1ffac86b")
+        self.assertEqual(buf.getvalue(), "")
+
+        cur.fetchall.side_effect = [
+            [(1, None, "singular_check", None, None, "WARN", "WARN", 1, None, None)],
+            [],
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            dq.print_failure_summary(conn, "5b6be8bd-9848-4f53-b26a-904a1ffac86b")
+        out = buf.getvalue()
+        self.assertIn("[WARN | WARN] model=singular | test=singular_check", out)
+        self.assertIn("columns: (none) | dimension: (none) | failures: 1", out)
+        self.assertNotIn("message:", out)
+        self.assertNotIn("quarantine:", out)
+        self.assertNotIn("samples", out)
+
+    def test_archive_invocation_prints_summary_after_archiving(self):
+        conn, storage = MagicMock(), MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchall.return_value = [(10,), (11,)]
+        order = []
+        with (
+            patch("src.common.db_client.get_connection", return_value=conn),
+            patch("src.config.settings.load_ingestion_config", return_value={}),
+            patch("src.tasks.build_storage", return_value=storage),
+            patch.object(dq, "archive_result", side_effect=lambda c, s, rid: order.append(("archive", rid))) as archive,
+            patch.object(dq, "print_failure_summary", side_effect=lambda c, inv: order.append(("summary", inv))) as summary,
+        ):
+            inv = "5B6BE8BD-9848-4F53-B26A-904A1FFAC86B"
+            dq.archive_invocation(inv)
+        self.assertEqual(archive.call_count, 2)
+        summary.assert_called_once_with(conn, "5b6be8bd-9848-4f53-b26a-904a1ffac86b")
+        self.assertEqual(
+            order,
+            [
+                ("archive", 10),
+                ("archive", 11),
+                ("summary", "5b6be8bd-9848-4f53-b26a-904a1ffac86b"),
+            ],
+        )
