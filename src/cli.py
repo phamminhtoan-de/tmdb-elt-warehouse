@@ -1,6 +1,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from heapq import heappush, heappushpop
 import json
 import os
 import signal
@@ -106,30 +107,50 @@ def legacy_event(line, origin):
     return data
 
 
-def read_events(path, position, origin):
+def _iter_events(stream, origin, remaining):
+    while remaining > 0:
+        raw = stream.readline(remaining)
+        if not raw.endswith(b"\n"):
+            # Leave the incomplete record for the next --follow poll.
+            stream.seek(-len(raw), os.SEEK_CUR)
+            break
+        remaining -= len(raw)
+        for line in raw.decode("utf8", errors="replace").splitlines():
+            try:
+                data = json.loads(line) if line.startswith("{") else legacy_event(line, origin)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and all(isinstance(data.get(k), str)
+                                              for k in ("timestamp", "level", "stage", "origin", "event")):
+                yield data
+
+
+def read_events(path, position, origin, *, matches=None, tail=None):
+    events = []
     try:
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
             inode, offset = position
             if stat.st_ino == inode and offset <= stat.st_size:
                 stream.seek(offset)
-            chunk = stream.read()
-            complete, _, partial = chunk.rpartition(b"\n")
-            position = (stat.st_ino, stream.tell() - len(partial))
+            remaining = stat.st_size - stream.tell()
+            for index, data in enumerate(_iter_events(stream, origin, remaining)):
+                if tail == 0 or (matches and not matches(data)):
+                    continue
+                if tail is None:
+                    events.append(data)
+                    continue
+                # Keep the latest matches per file, breaking timestamp ties by input order.
+                item = (data["timestamp"], index, data)
+                if len(events) < tail:
+                    heappush(events, item)
+                else:
+                    heappushpop(events, item)
+            position = (stat.st_ino, stream.tell())
     except (FileNotFoundError, PermissionError):
         return position, []
-    events = []
-    for line in complete.decode("utf8", errors="replace").splitlines():
-        try:
-            if line.startswith("{"):
-                data = json.loads(line)
-            else:
-                data = legacy_event(line, origin)
-            if isinstance(data, dict) and all(isinstance(data.get(k), str)
-                                              for k in ("timestamp", "level", "stage", "origin", "event")):
-                events.append(data)
-        except ValueError:
-            continue
+    if tail is not None:
+        events = [data for _, _, data in sorted(events)]
     return position, events
 
 
@@ -138,31 +159,33 @@ def view_logs(args):
     paths = {LOG_DIR / INGESTION_LOG_FILENAME: "AIRFLOW", cli_dir / INGESTION_LOG_FILENAME: "CLI"}
     positions = dict.fromkeys(paths, (None, 0))
     entities = split_csv(args.entity)
-    initial = True
+
+    def matches(data):
+        if args.origin and data["origin"] != args.origin:
+            return False
+        if args.level and data["level"] != args.level:
+            return False
+        if args.stage and data["stage"] != args.stage:
+            return False
+        if entities and data.get("entity") not in entities and data.get("model") not in entities:
+            return False
+        if args.run_id and args.run_id not in (
+            data.get("run_id"), data.get("run_short"), data.get("dag_run_id"), data.get("batch_id")
+        ):
+            return False
+        return args.all_batches or show_progress(data)
+
+    tail = args.tail
     color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     while True:
         rows = []
         for path, origin in paths.items():
-            positions[path], events = read_events(path, positions[path], origin)
-            for data in events:
-                if args.origin and data["origin"] != args.origin:
-                    continue
-                if args.level and data["level"] != args.level:
-                    continue
-                if args.stage and data["stage"] != args.stage:
-                    continue
-                if entities and data.get("entity") not in entities and data.get("model") not in entities:
-                    continue
-                if args.run_id and args.run_id not in (
-                    data.get("run_id"), data.get("run_short"), data.get("dag_run_id"), data.get("batch_id")
-                ):
-                    continue
-                if args.all_batches or show_progress(data):
-                    rows.append(data)
+            positions[path], events = read_events(path, positions[path], origin, matches=matches, tail=tail)
+            rows.extend(events)
         rows.sort(key=lambda row: row["timestamp"])
-        if initial:
-            rows = rows[-args.tail:] if args.tail else []
-            initial = False
+        if tail is not None:
+            rows = rows[-tail:] if tail else []
+            tail = None
         for row in rows:
             try:
                 print(render_event(row, color=color, merged=True), flush=True)
