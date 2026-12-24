@@ -154,10 +154,13 @@ def copy_manifest_parts(cur, storage, parts, manifest_total, spec, log):
     eligible_rows_loaded = 0
     file_sizes = {}
 
-    for part in parts:
+    total_files = len(parts)
+    for file_index, part in enumerate(parts, start=1):
         object_key = part["object_key"]
         log_event(log, "LOADING", entity=spec.entity, run_id=spec.run_id, mode=spec.mode,
-                  batch_id=spec.batch_id, file=object_key)
+                  batch_id=spec.batch_id, file=object_key, file_index=file_index,
+                  total_files=total_files, first_file=file_index == 1,
+                  last_file=file_index == total_files)
         try:
             data = storage.get_bytes(object_key)
         except FileNotFoundError as exc:

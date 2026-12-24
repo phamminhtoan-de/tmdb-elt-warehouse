@@ -19,6 +19,7 @@ from src.config.settings import LOG_DIR
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
+LOAD_FILE_LOG_INTERVAL = 50
 STATUS_COLORS = {
     "COMPLETED": 32, "PASS": 32, "PROCEED": 32,
     "FAILED": 31, "FAIL": 31, "ERROR": 31,
@@ -125,11 +126,16 @@ def duration(seconds):
 
 
 def show_progress(data):
-    if data.get("event") != "batch_processed":
-        return True
-    batch = data.get("batch")
-    return (not isinstance(batch, int) or data.get("first_batch") or
-            data.get("last_batch") or batch % 10 == 0)
+    event = data.get("event")
+    if event == "batch_processed":
+        batch = data.get("batch")
+        return (not isinstance(batch, int) or data.get("first_batch") or
+                data.get("last_batch") or batch % 10 == 0)
+    if event == "loading":
+        file_index = data.get("file_index")
+        return (not isinstance(file_index, int) or data.get("first_file") or
+                data.get("last_file") or file_index % LOAD_FILE_LOG_INTERVAL == 0)
+    return True
 
 
 def render_event(data, *, color=False, airflow=False, merged=False):
@@ -218,6 +224,9 @@ def render_event(data, *, color=False, airflow=False, merged=False):
                 parts.append(f"{value:,} {unit}")
             else:
                 parts.append(f"{key}={value}")
+            if key == "file" and "file_index" in data and data.get("total_files"):
+                pct = 100.0 * data["file_index"] / data["total_files"]
+                parts.append(f"{data['file_index']}/{data['total_files']} files ({pct:.1f}%)")
         if data.get("error_type"):
             parts.append(data["error_type"])
         if data.get("error_message") and event != "task_failed":
