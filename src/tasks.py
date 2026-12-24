@@ -12,6 +12,7 @@ from src.extract.extract_tmdb import (
     extract_entity,
     parse_utc_date,
     get_utc_today,
+    resolve_completed_full_state,
 )
 from src.common.db_client import initialize_warehouse_schemas
 from src.load.load_bronze import load_parquet_to_target
@@ -110,6 +111,15 @@ def validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resum
         raise ValueError("Run ID đã dùng cho full")
 
 
+def _attach_switched_metadata(output, switched, run_id):
+    if switched is None:
+        return output
+    output["effective_mode"] = "incremental"
+    if switched["pending_full_ids"]:
+        output["load_ids"] = list(dict.fromkeys([*switched["pending_full_ids"], run_id]))
+    return output
+
+
 def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, *, full):
     if full and "load_ids" in result:
         return {"entity": entity, **result}
@@ -122,7 +132,7 @@ def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, 
         expected_count=result["record_count"],
         allow_zero_records=allow_zero,
     )
-    return {
+    output = {
         "entity": entity,
         "run_id": run_id,
         "parquet_path": str(result["parquet_path"]),
@@ -131,6 +141,11 @@ def finalize_extract_result(entity, run_id, result, active_storage, allow_zero, 
         "window_start_date": result["window_start_date"].isoformat(),
         "window_end_date": result["window_end_date"].isoformat(),
     }
+    if result.get("effective_mode"):
+        output["effective_mode"] = result["effective_mode"]
+    if result.get("load_ids"):
+        output["load_ids"] = result["load_ids"]
+    return output
 
 
 def run_extract_task(
@@ -169,6 +184,32 @@ def run_extract_task(
     store = StateStore(conn, metadata_schema=load_cfg["metadata_schema"])
     full = effective_mode == "full"
     resume_cps = store.get_entity_checkpoints(run_id, entity)
+    switched_full = None
+    switched_watermark = None
+    entity_strategy = (extract_cfg["entities"].get(entity) or {}).get("strategy")
+    if full and entity_strategy in ("incremental", "full"):
+        switched_full = resolve_completed_full_state(
+            entity, run_id, store, storage, resume_cps, force=force, strategy=entity_strategy
+        )
+        if switched_full is not None:
+            effective_mode = "incremental"
+            full = False
+            stored_wm = store.get_watermark(entity)
+            switched_watermark = (
+                max(stored_wm, switched_full["index_date"])
+                if stored_wm is not None
+                else switched_full["index_date"]
+            )
+            log_event(
+                extract_logger,
+                "SWITCHED",
+                event="mode_switched",
+                entity=entity,
+                run_id=run_id,
+                mode="incremental",
+                reason="full_completed",
+                from_date=switched_watermark.isoformat(),
+            )
     validate_extract_mode_conflict(full, entity, parsed_start, parsed_end, resume_cps)
     detail_cp = resume_cps.get("detail_fetch")
 
@@ -178,19 +219,27 @@ def run_extract_task(
         and detail_cp.get("status") == "COMPLETED"
         and is_s3_uri(detail_cp.get("parquet_path"))
     ):
-        return reuse_completed_extract(
-            entity=entity,
-            run_id=run_id,
-            detail_cp=detail_cp,
-            active_storage=storage,
-            allow_zero=allow_zero,
-            parsed_start=parsed_start,
-            parsed_end=parsed_end,
-            run_date_utc=effective_run_date,
-            extract_logger=extract_logger,
+        return _attach_switched_metadata(
+            reuse_completed_extract(
+                entity=entity,
+                run_id=run_id,
+                detail_cp=detail_cp,
+                active_storage=storage,
+                allow_zero=allow_zero,
+                parsed_start=parsed_start,
+                parsed_end=parsed_end,
+                run_date_utc=effective_run_date,
+                extract_logger=extract_logger,
+            ),
+            switched_full,
+            run_id,
         )
 
-    watermark_date = None if full else store.get_watermark(entity)
+    watermark_date = (
+        switched_watermark
+        if switched_full is not None
+        else (None if full else store.get_watermark(entity))
+    )
     result = extract_entity(
         entity=entity,
         run_id=run_id,
@@ -208,8 +257,12 @@ def run_extract_task(
         force=force,
         should_stop=should_stop,
     )
-    return finalize_extract_result(
-        entity, run_id, result, storage, allow_zero, full=full
+    return _attach_switched_metadata(
+        finalize_extract_result(
+            entity, run_id, result, storage, allow_zero, full=full
+        ),
+        switched_full,
+        run_id,
     )
 
 

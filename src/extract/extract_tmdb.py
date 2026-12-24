@@ -674,6 +674,40 @@ class FullSession:
         return data
 
 
+def resolve_completed_full_state(entity, run_id, store, storage, resume_cps=None, *, force=False, strategy="incremental"):
+    if force or store is None:
+        return None
+    if strategy == "full":
+        latest_date = store.get_latest_bronze_load_date(entity)
+        if latest_date is None:
+            return None
+        return {
+            "index_date": latest_date,
+            "index_uri": None,
+            "total": None,
+            "pending_full_ids": [],
+        }
+    if storage is None:
+        return None
+    if resume_cps and "full_ids" in resume_cps:
+        return None
+    if store.get_checkpoint(run_id, entity, "full_ids"):
+        return None
+    latest = store.get_latest_full_checkpoint(entity)
+    if not latest or latest.get("status") == "IN_PROGRESS":
+        return None
+    index_uri = latest["parquet_path"]
+    index, _ = read_full_ids_index(storage, index_uri, entity)
+    if int(latest.get("chunk_index", 0) or 0) < int(index["total"]):
+        return None
+    return {
+        "index_date": date.fromisoformat(index["date"]),
+        "index_uri": index_uri,
+        "total": int(index["total"]),
+        "pending_full_ids": store.get_pending_full_runs(entity, index_uri),
+    }
+
+
 def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, should_stop, logger, started):
     latest = store.get_latest_full_checkpoint(entity)
     current = store.get_checkpoint(run_id, entity, "full_ids")
@@ -693,10 +727,6 @@ def resolve_full_session(entity, run_id, run_date, cfg, store, storage, force, s
         index_uri = previous["parquet_path"]
         index, page_prefix = read_full_ids_index(storage, index_uri, entity)
         start = previous["chunk_index"]
-        # A completed slice can still have IDs left. Only rotate an exhausted export.
-        requested_day = date.fromisoformat(index.get("requested_date", index["date"]))
-        if not current and start == index["total"] and run_date > requested_day:
-            previous = None
     if not previous:
         if should_stop():
             log_full_progress(logger, started, entity, run_id, "STOPPED", reason="stop_requested")
@@ -943,10 +973,77 @@ def extract_entity(
     )
 
     if strategy == "full":
-        return extract_full_refresh(
-            ctx, entity_cfg, window_end_date=default_end, full=mode == "full"
+        is_full = mode == "full"
+        switched = None
+        if is_full:
+            switched = resolve_completed_full_state(
+                entity, run_id, state_store, storage, resume_cps, force=force, strategy="full"
+            )
+            if switched is not None:
+                is_full = False
+                stored_wm = parse_utc_date(watermark_date)
+                if stored_wm is None and state_store is not None:
+                    stored_wm = state_store.get_watermark(entity)
+                effective_wm = (
+                    max(stored_wm, switched["index_date"])
+                    if stored_wm is not None
+                    else switched["index_date"]
+                )
+                log_event(
+                    log,
+                    "SWITCHED",
+                    event="mode_switched",
+                    entity=entity,
+                    run_id=run_id,
+                    mode="incremental",
+                    reason="full_completed",
+                    from_date=effective_wm.isoformat(),
+                )
+        result = extract_full_refresh(
+            ctx, entity_cfg, window_end_date=default_end, full=is_full
         )
+        if switched is not None:
+            result["effective_mode"] = "incremental"
+        return result
     if strategy == "incremental" and mode == "full":
+        completed_full = resolve_completed_full_state(
+            entity, run_id, state_store, storage, resume_cps, force=force
+        )
+        if completed_full is not None:
+            stored_wm = parse_utc_date(watermark_date)
+            if stored_wm is None and state_store is not None:
+                stored_wm = state_store.get_watermark(entity)
+            effective_wm = (
+                max(stored_wm, completed_full["index_date"])
+                if stored_wm is not None
+                else completed_full["index_date"]
+            )
+            log_event(
+                log,
+                "SWITCHED",
+                event="mode_switched",
+                entity=entity,
+                run_id=run_id,
+                mode="incremental",
+                reason="full_completed",
+                from_date=effective_wm.isoformat(),
+            )
+            result = extract_incremental_changes(
+                ctx=ctx,
+                entity_cfg=entity_cfg,
+                extract_cfg=extract_cfg,
+                run_date_utc=normalized_run_date,
+                watermark_date=effective_wm,
+                start_date_override=start_date_override,
+                end_date_override=end_date_override,
+                resume_cps=resume_cps,
+            )
+            result["effective_mode"] = "incremental"
+            pending_ids = completed_full["pending_full_ids"]
+            if pending_ids:
+                result["load_ids"] = list(dict.fromkeys([*pending_ids, run_id]))
+            return result
+
         def fetch(item_id):
             return fetch_one_detail(api_client, entity_cfg["detail_endpoint"],
                                     item_id, entity_cfg.get("append_to_response"))

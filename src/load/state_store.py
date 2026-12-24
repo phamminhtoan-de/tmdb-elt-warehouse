@@ -492,6 +492,25 @@ class StateStore:
         ).format(schema=sql.Identifier(self.metadata_schema))
         return [row[0] for row in self.fetch_all(query, (model_name, str(entity), str(index_uri)))]
 
+    def get_latest_bronze_load_date(self, entity):
+        model_name = bronze_model_name(entity)
+        query = sql.SQL(
+            """
+            SELECT (COALESCE(b.watermark_end, b.finished_at, t.finished_at) AT TIME ZONE 'UTC')::date
+            FROM {schema}.transform_log AS t
+            INNER JOIN {schema}.batch_log AS b
+                ON b.batch_id = t.batch_id
+            WHERE b.entity_name = %s
+              AND t.model_name = %s
+              AND t.target_layer = 'bronze'
+              AND t.status = 'SUCCESS'
+            ORDER BY COALESCE(b.watermark_end, b.finished_at, t.finished_at) DESC, b.batch_id DESC
+            LIMIT 1
+            """
+        ).format(schema=sql.Identifier(self.metadata_schema))
+        row = self.fetch_one(query, (str(entity), model_name))
+        return row[0] if row else None
+
     def reset_run(self, run_id, entity):
         batch_id = make_batch_id(entity, run_id)
         query = sql.SQL("DELETE FROM {schema}.batch_log WHERE batch_id = %s").format(
