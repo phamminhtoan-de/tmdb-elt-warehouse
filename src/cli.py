@@ -68,6 +68,8 @@ def build_parser():
     logs.add_argument("--tail", type=int, default=30)
     logs.add_argument("--origin", type=str.upper, choices=("AIRFLOW", "CLI"))
     logs.add_argument("--level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"))
+    logs.add_argument("--stage", type=str.upper,
+                      help="Lọc theo stage (VD: PIPELINE, EXTRACT, LOAD, SILVER, GOLD, DQ, SUMMARY).")
     logs.add_argument("--all-batches", action="store_true")
     return parser
 
@@ -147,7 +149,9 @@ def view_logs(args):
                     continue
                 if args.level and data["level"] != args.level:
                     continue
-                if entities and data.get("entity") not in entities:
+                if args.stage and data["stage"] != args.stage:
+                    continue
+                if entities and data.get("entity") not in entities and data.get("model") not in entities:
                     continue
                 if args.run_id and args.run_id not in (
                     data.get("run_id"), data.get("run_short"), data.get("dag_run_id"), data.get("batch_id")
