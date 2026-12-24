@@ -3,6 +3,7 @@ import logging
 
 import pendulum
 from airflow.sdk import Param, TaskGroup, Variable, dag, task
+from airflow.sdk.exceptions import AirflowFailException
 
 from src.config.settings import load_ingestion_config
 from src.runner import VALID_MODES, build_bronze_inputs, build_plan
@@ -17,19 +18,36 @@ DBT_TIMEOUT = timedelta(minutes=30)
 
 RUN_ID_PATTERN = r"^$|^[A-Za-z0-9_.:=-]+$"
 
-log = logging.getLogger("tmdb.dag")
-
 
 def log_failure_callback(context):
+    from src.logger import airflow_context, get_ingestion_logger, log_event
+
     ti = context.get("task_instance")
-    log.error(
-        "TMDB task FAILED | dag=%s | task=%s | run=%s | try=%s | map_index=%s",
-        getattr(ti, "dag_id", None),
-        getattr(ti, "task_id", None),
-        getattr(ti, "run_id", None),
-        getattr(ti, "try_number", None),
-        getattr(ti, "map_index", None),
-    )
+    exc = context.get("exception")
+    with airflow_context({
+        "dag_id": getattr(ti, "dag_id", None),
+        "dag_run_id": getattr(ti, "run_id", None),
+        "task_id": getattr(ti, "task_id", None),
+        "try_number": getattr(ti, "try_number", None),
+    }):
+        log_event(
+            get_ingestion_logger("pipeline"),
+            "FAILED",
+            event="task_failed",
+            level=logging.ERROR,
+            failed_task=getattr(ti, "task_id", None),
+            map_index=getattr(ti, "map_index", None),
+            error_type=type(exc).__name__ if exc else None,
+        )
+
+
+def _task_log_fields(ti):
+    return {
+        "dag_id": ti.dag_id,
+        "dag_run_id": ti.run_id,
+        "task_id": ti.task_id,
+        "try_number": ti.try_number,
+    }
 
 
 def build_dbt_command(select, target_name, indirect_selection="cautious"):
@@ -215,11 +233,9 @@ def optional_date(description):
 def tmdb_elt_pipeline():
     @task(max_active_tis_per_dag=1)
     def execution_plan(params=None, dag_run=None, ti=None):
-        from airflow.exceptions import AirflowFailException
         from src.logger import airflow_context, get_ingestion_logger, log_event
 
-        with airflow_context({"dag_id": ti.dag_id, "dag_run_id": ti.run_id,
-                              "task_id": ti.task_id, "try_number": ti.try_number}):
+        with airflow_context(_task_log_fields(ti)):
             log_event(get_ingestion_logger("pipeline"), "STARTED", event="pipeline_started")
 
         if dag_run.run_type != "scheduled" and ti.get_dr_count(dag_id=ti.dag_id, states=["running"]) > 1:
@@ -227,6 +243,16 @@ def tmdb_elt_pipeline():
         when = (dag_run.logical_date or dag_run.run_after).astimezone(pendulum.UTC)
         stamp = when.strftime("%Y%m%d" if dag_run.run_type == "scheduled" else "%Y%m%dT%H%M%S%fZ")
         plan = build_plan(dict(params), ENTITIES, stamp, when.date().isoformat())
+        with airflow_context(_task_log_fields(ti)):
+            log_event(
+                get_ingestion_logger("pipeline"),
+                "PLANNED",
+                event="plan_built",
+                source=plan["source"],
+                mode=plan.get("mode"),
+                entities=len(plan["entities"]),
+                stop_after=plan["stop_after"],
+            )
         if plan.get("mode") == "full" and Variable.get(STOP_KEY, default=None) is None:
             Variable.set(STOP_KEY, "false")
         return plan
@@ -335,17 +361,38 @@ def tmdb_elt_pipeline():
 
         tables = [table for table in loaded if table]
         completed = sum(table["loaded"] for table in tables)
-        if tables:
-            elapsed = max(t["finish"] for t in tables) - min(t["start"] for t in tables)
-            with airflow_context(log_fields, plan):
+        silver_requested = plan["stop_after"] in ("silver", "gold")
+        proceed = silver_requested and completed > 0
+        with airflow_context(log_fields, plan):
+            if tables:
+                elapsed = max(t["finish"] for t in tables) - min(t["start"] for t in tables)
                 log_event(get_ingestion_logger("summary"), "SUCCESS", event="summary", command="bronze",
                           completed=completed, skipped=len(tables) - completed, failed=0,
                           rows_loaded=sum(t["rows"] for t in tables), duration_s=round(elapsed, 3))
-        return plan["stop_after"] in ("silver", "gold") and completed > 0
+            if proceed:
+                log_event(get_ingestion_logger("pipeline"), "PROCEED", event="layer_transition",
+                          next="silver_layer", stop_after=plan["stop_after"])
+            else:
+                reason = "no_batches_loaded" if silver_requested else "stop_after_bronze"
+                log_event(get_ingestion_logger("pipeline"), "SKIPPED", event="layer_transition",
+                          next="silver_layer", stop_after=plan["stop_after"], reason=reason)
+        return proceed
 
     @task.short_circuit
-    def run_gold(plan):
-        return plan["stop_after"] == "gold"
+    def run_gold(plan, log_fields):
+        from src.logger import airflow_context, get_ingestion_logger, log_event
+
+        proceed = plan["stop_after"] == "gold"
+        with airflow_context(log_fields, plan):
+            log_event(
+                get_ingestion_logger("pipeline"),
+                "PROCEED" if proceed else "SKIPPED",
+                event="layer_transition",
+                next="gold_layer",
+                stop_after=plan["stop_after"],
+                reason=None if proceed else f"stop_after_{plan['stop_after']}",
+            )
+        return proceed
 
     plan = execution_plan()
     with TaskGroup(group_id="raw_layer", tooltip="Extract từ API hoặc quét Parquet trên MinIO"):
@@ -374,7 +421,7 @@ def tmdb_elt_pipeline():
     silver_layer = build_silver_layer()
     gold_layer = build_gold_layer()
 
-    run_silver(plan, loaded, TASK_LOG_FIELDS) >> silver_layer >> run_gold(plan) >> gold_layer
+    run_silver(plan, loaded, TASK_LOG_FIELDS) >> silver_layer >> run_gold(plan, TASK_LOG_FIELDS) >> gold_layer
 
 
 tmdb_elt_pipeline()
