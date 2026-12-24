@@ -314,9 +314,13 @@ def tmdb_elt_pipeline():
                 force=full and plan["force"], should_stop=should_stop if full else None,
             )
         data = result[entity]["extract"]
-        return {
-            "entity": entity, "ids": data.get("load_ids", [data["run_id"]]),
+        output = {
+            "entity": entity,
+            "ids": data.get("load_ids", [data["run_id"]]),
         }
+        if data.get("effective_mode"):
+            output["effective_mode"] = data["effective_mode"]
+        return output
 
     @task.external_python(python=PIPELINE_PYTHON, pool=INGESTION_POOL, expect_airflow=False,
                           execution_timeout=LOAD_TIMEOUT)
@@ -351,7 +355,10 @@ def tmdb_elt_pipeline():
 
         item = next(batch for batch in batches if batch["entity"] == entity)
         if plan.get("mode") == "full":
-            options = {"planned_ids": item["ids"], "no_watermark": True}
+            options = {
+                "planned_ids": item["ids"],
+                "no_watermark": item.get("effective_mode") != "incremental",
+            }
         elif plan["source"] == "api":
             options = {"run_id": plan["run_id"], "replace": plan["force"],
                        "no_watermark": not plan["update_watermark"]}

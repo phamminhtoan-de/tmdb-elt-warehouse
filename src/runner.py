@@ -145,7 +145,15 @@ def build_bronze_inputs(plan, outputs):
             raise PlanError(f"Không tìm thấy run_id: {sorted(missing)}")
     if plan["dry_run"] or plan["stop_after"] == "extract":
         return []
-    return [{"entity": i["entity"], "ids": i["ids"]} for i in items if i["ids"]]
+    return [
+        {
+            "entity": i["entity"],
+            "ids": i["ids"],
+            **({"effective_mode": i["effective_mode"]} if i.get("effective_mode") else {}),
+        }
+        for i in items
+        if i["ids"]
+    ]
 
 
 def split_csv(values):
@@ -352,7 +360,8 @@ def execute_full_pipeline(entities, args, config, initialize):
         ids = ext.get("load_ids", [ext["run_id"]])
         if not ids:
             continue
-        loaded = execute_pipeline("load", [entity], Options(no_watermark=True),
+        no_watermark = ext.get("effective_mode") != "incremental"
+        loaded = execute_pipeline("load", [entity], Options(no_watermark=no_watermark),
                          config=config, initialize=False, planned_ids=ids)
         result["loads"] = loaded
         if any(item["status"] != "SUCCESS" for item in loaded.values()):
