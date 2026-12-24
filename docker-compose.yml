@@ -1,3 +1,4 @@
+name: tmdb_elt_warehouse
 services:
   minio:
     image: cgr.dev/chainguard/minio:latest

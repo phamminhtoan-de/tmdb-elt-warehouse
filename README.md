@@ -51,11 +51,13 @@ flowchart TD
         E["bronze (4 bảng JSONB)"] -->|dbt| F["silver_stg (4) → silver_int (7)"]
         F --> G["gold_core (9 bảng Star Schema)"]
         G --> H["gold_analytics (7 bảng OBT)"]
-        M["metadata (batch_log, file_log, transform_log)"]
+        M["metadata · 3 bảng vận hành và 3 bảng chất lượng dữ liệu"]
     end
     D --> E
     B -.-> M
     D -.-> M
+    F & G & H -.->|dbt tests| M
+    M -.->|Dữ liệu vi phạm| Q["MinIO · quarantine/"]
     H --> I["SQL / BI"]
 ```
 
@@ -77,6 +79,9 @@ tmdb_elt_warehouse/
 ├── dbt_transform/
 │   ├── dbt_project.yml                # Cấu hình schema và materialization
 │   ├── macros/
+│   │   ├── data_quality.sql           # Kết quả và liên kết với transform
+│   │   ├── dq_failures.sql            # Mẫu lỗi và dữ liệu chờ xuất Parquet
+│   │   ├── transform_log.sql          # Trạng thái model theo batch
 │   │   └── generate_schema_name.sql   # Đặt tên schema và đồng bộ batch Silver, Gold
 │   └── models/
 │       ├── staging/                   # 4 model stg_* (silver_stg)
@@ -86,6 +91,7 @@ tmdb_elt_warehouse/
 │           └── analytics/             # 7 model mart_*_analytics (gold_analytics)
 ├── src/
 │   ├── cli.py                         # Giao diện dòng lệnh extract / load / all / logs
+│   ├── data_quality.py                # Chạy dbt và lưu lỗi trên MinIO
 │   ├── logger.py                      # Logging UTC JSONL có xoay vòng file
 │   ├── runner.py                      # Lập kế hoạch (DAG) và điều phối pipeline
 │   ├── tasks.py                       # Khởi tạo hạ tầng, chạy extract và load
@@ -134,7 +140,17 @@ tmdb_elt_warehouse/
 
 ## 7. Cơ sở dữ liệu (Database)
 
-### 7.1. Schema `metadata` (3 bảng: `batch_log`, `file_log`, `transform_log`)
+### 7.1. Schema `metadata` (6 bảng)
+
+```mermaid
+erDiagram
+    batch_log ||--o{ file_log : batch_id
+    batch_log ||--o{ transform_log : batch_id
+    transform_log ||--o{ data_quality_transforms : transform_id
+    data_quality_results ||--o{ data_quality_transforms : result_id
+    data_quality_results ||--o{ data_quality_failures : result_id
+    batch_log o|--o{ data_quality_failures : source_batch_id
+```
 
 Khi nâng cấp từ 4 bảng cũ, hãy sao lưu metadata và đợi các task đang chạy kết thúc. Lần khởi tạo đầu tiên chuyển các bảng gốc và 4 bảng theo dõi batch của Silver sang `metadata_legacy`, rồi nhập dữ liệu vào 3 bảng mới trong cùng một giao dịch PostgreSQL. Nếu có lỗi, PostgreSQL hoàn tác toàn bộ giao dịch. Các lần khởi tạo sau bỏ qua những bảng đã chuyển.
 
@@ -183,10 +199,43 @@ Checkpoint của từng phase nằm trong `batch_log.checkpoint`. Chỉ các m�
 | `model_name` | `TEXT` | Tên model (`bronze_<entity>`, `stg_*`, `int_*`, `dim_*`, `fct_*`, `bridge_*`, `mart_*`) |
 | `source_layer`, `target_layer` | `TEXT` | Lớp nguồn/đích (`raw`, `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`) |
 | `source_loaded_at` | `TIMESTAMPTZ` | Mốc `MAX(bronze.loaded_at)` để phát hiện batch bị replace |
+| `last_invocation_id` | `UUID` | Lần dbt gần nhất ghi trạng thái transform này. Có thể NULL với Bronze và lịch sử cũ |
 | `input_records`, `output_records`, `inserted_records`, `updated_records`, `rejected_records` | `BIGINT` | Số dòng đầu vào, đầu ra, chèn, cập nhật, bị loại |
 | `status` | `TEXT` | `PENDING`, `RUNNING`, `SUCCESS`, `FAILED`, `STALE` |
 | `started_at`, `finished_at` | `TIMESTAMPTZ` | Thời điểm bắt đầu / kết thúc |
 | `error_message` | `TEXT` | Thông báo lỗi (nếu `FAILED`) |
+
+**Data Quality**
+
+Task `init_infra` áp dụng DDL trong `src/sql/001_init_metadata_and_targets.sql` cho cả kho mới và kho đã có dữ liệu. Cần khởi tạo trước khi chạy dbt. Hai hook `on-run-end` lần lượt ghi transform và kết quả test.
+
+| Bảng | Dữ liệu được lưu |
+|---|---|
+| `metadata.data_quality_results` | Một dòng cho mỗi cặp `invocation_id, test_unique_id`, gồm trạng thái, phiên bản rule, tham số, cột, ngưỡng, số vi phạm, SQL và thời gian kiểm tra. Dùng `airflow_run_id` để gom các task cùng DAG run. Retry có invocation mới. |
+| `metadata.data_quality_failures` | Tối đa 100 mẫu mỗi kết quả. `record_key` và `raw_data` dùng JSONB. `source_batch_id` có thể NULL nếu model không giữ batch nguồn. |
+| `metadata.data_quality_transforms` | Liên kết từng kết quả với các transform thành công cùng model và invocation, kèm mốc `source_loaded_at`. Chạy riêng `dbt test` hoặc build không xử lý batch mới sẽ không có liên kết mới. |
+
+Quy tắc được quản lý trong YAML của dbt. Mặc định dùng ID test của dbt và phiên bản `1`. Khi sửa quy tắc, giữ ổn định `config.meta.rule_id` và tăng `config.meta.rule_version`. Với `stg_movies`, R01 kiểm tra ID trên mọi dòng. R02 kiểm tra tiêu đề, R03 kiểm tra điểm từ 0 đến 10, R04 kiểm tra số lượt vote không âm và R05 kiểm tra điểm khác NULL trên các phim chưa bị xóa. R03 bỏ qua điểm NULL để R05 xử lý. R04 chỉ xét số lượt vote đã biết.
+
+`evaluated_rows` lấy từ model khi chạy hook, có xét điều kiện lọc của test. `failure_count` do dbt trả về. Với kiểm tra duy nhất, đơn vị là nhóm khóa trùng. Không cộng số vi phạm để suy ra số phim lỗi. Khi tổng hợp, đếm kết quả trước khi nối bảng mẫu hoặc bảng liên kết để tránh nhân số liệu.
+
+```sql
+SELECT invocation_id, airflow_run_id, max(executed_at) AS last_test,
+       count(*) AS tests, count(*) FILTER (WHERE status = 'PASS') AS passed,
+       count(*) FILTER (WHERE status IN ('FAIL','ERROR')) AS failed,
+       count(*) FILTER (WHERE status = 'WARN') AS warnings,
+       count(*) FILTER (WHERE status = 'SKIPPED') AS skipped
+FROM metadata.data_quality_results
+GROUP BY invocation_id, airflow_run_id
+ORDER BY last_test DESC LIMIT 20;
+
+SELECT r.executed_at, r.model_name, r.rule_id, r.status, r.failure_count,
+       f.source_batch_id, f.record_key, f.invalid_value, f.expected_value, r.failure_path
+FROM metadata.data_quality_results r
+LEFT JOIN metadata.data_quality_failures f USING (result_id)
+WHERE r.status IN ('FAIL','WARN','ERROR')
+ORDER BY r.result_id DESC LIMIT 100;
+```
 
 ### 7.2. Schema `bronze` (4 bảng: `movie_genres`, `movies`, `tv`, `people`)
 
@@ -396,7 +445,19 @@ Chạy riêng từng nhóm (`test_cli_and_plan`, `test_extract`, `test_logger`):
 python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
 ```
 
-Ngoài ra, khi pipeline chạy trên Airflow, mỗi task dbt thực thi `dbt build` để kiểm tra ràng buộc dữ liệu ở cả Silver và Gold.
+Airflow chạy `dbt build` qua `src.data_quality`. Để kiểm tra Silver và Gold độc lập, ghi kết quả vào PostgreSQL và xuất dữ liệu vi phạm sang MinIO, dùng lệnh sau.
+
+```powershell
+docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_quality test --project-dir /opt/tmdb/dbt_transform --profiles-dir /opt/tmdb/dbt_transform --target-path /tmp/dbt_target/dq_check --log-path /tmp/dbt_logs/dq_check
+```
+
+Chạy trực tiếp `dbt test` vẫn ghi kết quả và mẫu vào PostgreSQL. Khi dùng `src.data_quality`, hook chạy lại SQL của các test có vi phạm để lấy dữ liệu tại thời điểm kết thúc, lưu tạm vào `dq_work.failed_<result_id>` rồi xuất Parquet có cột `raw_data` dạng chuỗi JSON. Với test unique, file chứa các nhóm trùng do test trả về. Tránh ghi đồng thời vào model đang kiểm tra. Nếu số dòng xuất khác số vi phạm, hệ thống báo lỗi và giữ bảng tạm để điều tra.
+
+Đường dẫn MinIO có dạng `quarantine/<model>/dt=<ngày UTC>/invocation_id=<uuid>/rule_id=<rule>/failures.parquet`. Sau khi kiểm tra kích thước file, hệ thống cập nhật `failure_path` và xóa bảng tạm trong cùng giao dịch. Nếu MinIO gián đoạn, dùng UUID trong `data_quality_results` để thử lại các file chưa xuất.
+
+```powershell
+docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_quality archive --invocation-id <UUID>
+```
 
 ## 13. Tài liệu tham khảo (References)
 

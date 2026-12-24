@@ -106,6 +106,7 @@
                                         status,
                                         started_at,
                                         finished_at,
+                                        last_invocation_id,
                                         error_message
                                     )
                                     select
@@ -122,6 +123,7 @@
                                         'SUCCESS',
                                         now(),
                                         now(),
+                                        '{{ invocation_id }}'::uuid,
                                         null
                                     from candidate_batches cb
                                     left join bronze_counts bc on bc.batch_id = cb.run_id
@@ -135,6 +137,7 @@
                                         rejected_records = excluded.rejected_records,
                                         status = 'SUCCESS',
                                         finished_at = now(),
+                                        last_invocation_id = excluded.last_invocation_id,
                                         error_message = null;
                                 {% else %}
                                     with candidate_batches as (
@@ -174,6 +177,7 @@
                                         status,
                                         started_at,
                                         finished_at,
+                                        last_invocation_id,
                                         error_message
                                     )
                                     select
@@ -190,6 +194,7 @@
                                         'SUCCESS',
                                         now(),
                                         now(),
+                                        '{{ invocation_id }}'::uuid,
                                         null
                                     from candidate_batches cb
                                     on conflict (batch_id, model_name, target_layer) do update set
@@ -201,6 +206,7 @@
                                         rejected_records = excluded.rejected_records,
                                         status = 'SUCCESS',
                                         finished_at = now(),
+                                        last_invocation_id = excluded.last_invocation_id,
                                         error_message = null;
                                 {% endif %}
                             {% endset %}
@@ -242,6 +248,7 @@
                                     status,
                                     started_at,
                                     finished_at,
+                                    last_invocation_id,
                                     error_message
                                 )
                                 select
@@ -253,11 +260,13 @@
                                     'FAILED',
                                     now(),
                                     now(),
+                                    '{{ invocation_id }}'::uuid,
                                     '{{ safe_err }}'
                                 from candidate_batches cb
                                 on conflict (batch_id, model_name, target_layer) do update set
                                     status = 'FAILED',
                                     finished_at = now(),
+                                    last_invocation_id = excluded.last_invocation_id,
                                     error_message = excluded.error_message;
                             {% endset %}
                             {% do run_query(fail_sql) %}

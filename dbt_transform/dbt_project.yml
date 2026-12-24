@@ -15,6 +15,7 @@ clean-targets:
 
 on-run-end:
   - "{{ log_dbt_run_results(results) }}"
+  - "{{ log_data_quality_results(results) }}"
 
 models:
   dbt_transform:

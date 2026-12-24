@@ -13,5 +13,6 @@ tests/
 /tests/*
 !/tests/helpers.py
 !/tests/test_cli_and_plan.py
+!/tests/test_data_quality.py
 !/tests/test_extract.py
 !/tests/test_logger.py

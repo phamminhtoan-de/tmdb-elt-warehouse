@@ -9,7 +9,6 @@ from src.runner import VALID_MODES, build_bronze_inputs, build_plan
 
 
 PIPELINE_PYTHON = "/opt/venvs/pipeline/bin/python"
-DBT_BIN = "/opt/venvs/pipeline/bin/dbt"
 INGESTION_POOL = "tmdb_ingestion"
 
 INIT_TIMEOUT = timedelta(minutes=10)
@@ -35,7 +34,7 @@ def log_failure_callback(context):
 
 def build_dbt_command(select, target_name, indirect_selection="cautious"):
     return (
-        f"{DBT_BIN} build "
+        f"{PIPELINE_PYTHON} -m src.data_quality build "
         "--project-dir /opt/tmdb/dbt_transform "
         "--profiles-dir /opt/tmdb/dbt_transform "
         f"--target-path /tmp/dbt_target/{target_name} "

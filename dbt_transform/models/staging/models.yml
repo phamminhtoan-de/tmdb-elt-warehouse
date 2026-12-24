@@ -25,7 +25,35 @@ models:
     columns:
       - name: movie_id
         data_tests:
-          - not_null
+          - not_null:
+              config:
+                meta: {rule_id: R01, rule_version: "1"}
+      - name: title
+        data_tests:
+          - not_null:
+              config:
+                where: "not is_deleted"
+                meta: {rule_id: R02, rule_version: "1"}
+      - name: vote_average
+        data_tests:
+          - dbt_utils.accepted_range:
+              name: rating_range
+              arguments: {min_value: 0, max_value: 10}
+              config:
+                where: "not is_deleted and vote_average is not null"
+                meta: {rule_id: R03, rule_version: "1", dimension: Validity}
+          - not_null:
+              config:
+                where: "not is_deleted"
+                meta: {rule_id: R05, rule_version: "1"}
+      - name: vote_count
+        data_tests:
+          - dbt_utils.accepted_range:
+              name: votes_non_negative
+              arguments: {min_value: 0}
+              config:
+                where: "not is_deleted and vote_count is not null"
+                meta: {rule_id: R04, rule_version: "1", dimension: Validity}
       - name: snapshot_date
         data_tests:
           - not_null

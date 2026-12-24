@@ -111,6 +111,7 @@
                 status,
                 started_at,
                 finished_at,
+                last_invocation_id,
                 error_message
             )
             select
@@ -127,6 +128,7 @@
                 'SUCCESS',
                 now(),
                 now(),
+                '{{ invocation_id }}'::uuid,
                 null
             from pg_temp.silver_batches sb
             inner join metadata.batch_log b
@@ -140,7 +142,10 @@
                 rejected_records = excluded.rejected_records,
                 status = 'SUCCESS',
                 finished_at = now(),
-                error_message = null;
+                last_invocation_id = excluded.last_invocation_id,
+                error_message = null
+            where transform_log.status <> 'SUCCESS'
+               or transform_log.source_loaded_at is distinct from excluded.source_loaded_at;
         end if;
     end $finish$;
 {% endmacro %}
