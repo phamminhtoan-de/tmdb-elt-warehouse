@@ -1,6 +1,6 @@
 # TMDB ELT Warehouse
 
-> Kho dữ liệu phim, chương trình truyền hình, thể loại và diễn viên xây từ The Movie Database (TMDB), phục vụ phân tích xu hướng điểm đánh giá và doanh thu theo thời gian.
+> A movie, TV series, genre, and cast data warehouse built from The Movie Database (TMDB) API to analyze rating and revenue trends over time.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![Airflow](https://img.shields.io/badge/Apache_Airflow-3.4.1-017CEE.svg?style=flat&logo=apacheairflow&logoColor=white)](https://airflow.apache.org/)
@@ -11,191 +11,191 @@
 
 ---
 
-## 1. Tổng quan (Overview)
+## 1. Overview
 
-- **Tên dự án:** TMDB ELT Warehouse
-- **Mục tiêu:** Xây dựng pipeline ELT tự động thu thập dữ liệu từ TMDB hằng ngày, lưu trữ thô dạng Parquet trên MinIO, nạp vào PostgreSQL và biến đổi bằng dbt qua các tầng Bronze → Silver → Gold.
-- **Vấn đề cần giải quyết:** API TMDB chỉ trả điểm đánh giá, lượt bình chọn và doanh thu tại thời điểm gọi, không cung cấp lịch sử thay đổi theo ngày. Hệ thống tự thu thập định kỳ, lưu từng phiên bản, khử trùng theo ngày và cho phép chạy lại an toàn mà không nạp trùng dữ liệu.
-- **Đối tượng sử dụng:** Data Engineer, Data Analyst / người dùng SQL và công cụ BI phân tích dữ liệu phim, TV và diễn viên.
-- **Trạng thái:** Đã hoàn thành
+- **Project Name:** TMDB ELT Warehouse
+- **Objective:** Build an automated ELT pipeline that extracts data from TMDB daily, lands raw Parquet files in MinIO, loads them into PostgreSQL, and transforms them with dbt across the Bronze → Silver → Gold layers.
+- **Problem Statement:** The TMDB API only returns current ratings, vote counts, and revenue at query time without providing daily historical snapshots. This system collects data on a schedule, preserves historical snapshots, deduplicates by day, and supports safe idempotent reruns without loading duplicate records.
+- **Target Audience:** Data Engineers, Data Analysts, SQL users, and BI tools analyzing movie, TV, and cast data.
+- **Status:** Completed
 
-### Tính năng chính
-- [x] Thu thập tự động 4 nhóm dữ liệu (`movie_genres`, `movies`, `tv`, `people`) theo lịch hằng ngày trên Airflow.
-- [x] Chế độ `full` mặc định đọc TMDB Daily ID Exports theo độ phổ biến giảm dần. Chế độ `incremental` gọi Changes API theo cửa sổ ngày UTC.
-- [x] Chốt đợt dữ liệu trên MinIO bằng file Parquet nén Snappy và manifest `_SUCCESS`.
-- [x] Dừng và tiếp tục an toàn ở chế độ `full` nhờ checkpoint trong PostgreSQL, giới hạn mỗi phiên (`max_batches_per_run`, `max_duration_minutes`), biến Airflow `tmdb_extract_stop` và bắt tín hiệu `SIGINT`/`SIGTERM`.
-- [x] Nạp dữ liệu idempotent bằng PostgreSQL `COPY`, đối soát số dòng với manifest và rollback nếu lỗi.
-- [x] Nạp lại các đợt đã chốt từ MinIO (`source=parquet`) theo `pending_only`, `specific_runs`, `date_range` hoặc `all` kèm chế độ `dry_run`.
-- [x] Xử lý bản ghi bị xóa trên TMDB (HTTP 404 → cờ `is_deleted=true`) để tầng Silver lọc bỏ.
-- [x] Khóa theo entity (PostgreSQL advisory lock) tránh hai tiến trình ghi chồng nhau.
-- [x] Biến đổi dữ liệu 27 model dbt qua Silver (staging, intermediate) và Gold (Star Schema + 7 bảng báo cáo OBT) kèm kiểm thử chất lượng dữ liệu.
-- [x] Giao diện CLI cục bộ hỗ trợ `extract`, `load` (tự quét batch pending hoặc chỉ định `--run-id`) và `all`.
+### Key Features
+- [x] Daily scheduled ingestion of 4 entity groups (`movie_genres`, `movies`, `tv`, `people`) orchestrated by Airflow.
+- [x] `full` mode defaults to TMDB Daily ID Exports ordered by descending popularity; `incremental` mode calls the Changes API by UTC date window.
+- [x] Atomic batch sealing on MinIO using Snappy-compressed Parquet files and a `_SUCCESS` manifest.
+- [x] Safe stop-and-resume in `full` mode backed by PostgreSQL checkpoints, per-run limits (`max_batches_per_run`, `max_duration_minutes`), Airflow Variable `tmdb_extract_stop`, and `SIGINT`/`SIGTERM` signal handling.
+- [x] Idempotent loading via PostgreSQL `COPY` with manifest row-count reconciliation and automatic rollback on failure.
+- [x] Re-loading sealed batches from MinIO (`source=parquet`) using `pending_only`, `specific_runs`, `date_range`, or `all` scopes, plus `dry_run` support.
+- [x] Soft-delete handling for removed TMDB records (HTTP 404 → `is_deleted=true`), filtered out in the Silver layer.
+- [x] Per-entity PostgreSQL advisory locks to prevent concurrent overlapping writes.
+- [x] 27 dbt models transforming data through Silver (staging, intermediate) and Gold (Star Schema + 7 OBT analytics marts) with automated data quality checks.
+- [x] Local CLI supporting `extract`, `load` (auto-scanning pending batches or targeting `--run-id`), and `all`.
 
 ---
 
-## 2. Kiến trúc hệ thống (Architecture)
+## 2. Architecture
 
-Hệ thống áp dụng kiến trúc **ELT**. Airflow điều phối Python lấy dữ liệu từ TMDB API, ghi Parquet kèm manifest `_SUCCESS` lên MinIO, sau đó nạp nguyên trạng vào schema `bronze` của PostgreSQL bằng `COPY`. Tầng biến đổi dbt chạy SQL trực tiếp trong PostgreSQL để làm sạch, khử trùng và tổng hợp dữ liệu thành Star Schema (`gold_core`) và các bảng báo cáo (`gold_analytics`). Khi chọn `source=parquet`, Airflow bỏ qua bước gọi TMDB và đọc thẳng các đợt đã chốt trên MinIO.
+The system follows an **ELT** architecture. Airflow orchestrates Python jobs that fetch data from the TMDB API, write Parquet files with a `_SUCCESS` manifest to MinIO, and load raw payloads into the PostgreSQL `bronze` schema via `COPY`. dbt runs SQL transformations directly inside PostgreSQL to clean, deduplicate, and aggregate records into a Star Schema (`gold_core`) and reporting marts (`gold_analytics`). When `source=parquet` is selected, Airflow skips TMDB API calls and reads sealed batches directly from MinIO.
 
 ```mermaid
 flowchart TD
     A["Airflow · tmdb_elt_pipeline"]
     A -->|source=api| B["Python Extract (TMDB API)"]
-    A -->|source=parquet| R["Quét đợt _SUCCESS trên MinIO"]
+    A -->|source=parquet| R["Scan _SUCCESS batches on MinIO"]
     B --> C["MinIO · Parquet + _SUCCESS"]
     C --> D["Python Load (PostgreSQL COPY)"]
     R --> D
-    subgraph PG["PostgreSQL · kho dữ liệu"]
-        E["bronze (4 bảng JSONB)"] -->|dbt| F["silver_stg (4) → silver_int (7)"]
-        F --> G["gold_core (9 bảng Star Schema)"]
-        G --> H["gold_analytics (7 bảng OBT)"]
-        M["metadata · 3 bảng vận hành và 3 bảng chất lượng dữ liệu"]
+    subgraph PG["PostgreSQL · Data Warehouse"]
+        E["bronze (4 JSONB tables)"] -->|dbt| F["silver_stg (4) → silver_int (7)"]
+        F --> G["gold_core (9 Star Schema tables)"]
+        G --> H["gold_analytics (7 OBT marts)"]
+        M["metadata · 3 operational & 3 data quality tables"]
     end
     D --> E
     B -.-> M
     D -.-> M
     F & G & H -.->|dbt tests| M
-    M -.->|Dữ liệu vi phạm| Q["MinIO · quarantine/"]
+    M -.->|Failed records| Q["MinIO · quarantine/"]
     H --> I["SQL / BI"]
 ```
 
-| Tầng | Nơi lưu | Số bảng / model | Vai trò |
-|------|---------|-----------------|---------|
-| Raw | MinIO (`tmdb-raw`) | Parquet + `_SUCCESS` | Lưu bản gốc nén Snappy, mặc định 100 ID/part |
-| Bronze | `bronze` | 4 bảng | Lưu nguyên `payload` JSONB, ID nguồn, cờ xóa, `batch_id`, thời điểm lấy/nạp |
-| Silver Staging | `silver_stg` | 4 model | Tách cột từ JSONB, ép kiểu, chuẩn hóa ngày và giá trị thiếu |
-| Silver Intermediate | `silver_int` | 7 model | Chọn bản mới nhất, khử trùng theo ngày, tách mảng cast/genre, hợp nhất people |
-| Gold Core | `gold_core` | 9 model | 5 bảng chiều, 2 bảng fact snapshot theo ngày, 2 bảng bridge nhiều-nhiều |
-| Gold Analytics | `gold_analytics` | 7 model | 7 bảng OBT phẳng sẵn sàng cho truy vấn và BI |
+| Layer | Storage | Tables / Models | Role |
+|-------|---------|-----------------|------|
+| Raw | MinIO (`tmdb-raw`) | Parquet + `_SUCCESS` | Stores Snappy-compressed raw snapshots, defaulting to 100 IDs per part |
+| Bronze | `bronze` | 4 tables | Stores raw JSONB `payload`, source ID, delete flag, `batch_id`, and extract/load timestamps |
+| Silver Staging | `silver_stg` | 4 models | Unpacks JSONB columns, casts types, normalizes dates and missing values |
+| Silver Intermediate | `silver_int` | 7 models | Selects latest versions, deduplicates by day, flattens cast/genre arrays, merges people records |
+| Gold Core | `gold_core` | 9 models | 5 dimensions, 2 daily snapshot facts, and 2 many-to-many bridge tables |
+| Gold Analytics | `gold_analytics` | 7 models | 7 flat OBT tables ready for SQL querying and BI |
 
 ---
 
-## 3. Công nghệ sử dụng (Tech Stack)
+## 3. Tech Stack
 
-| Thành phần | Công nghệ / Phiên bản | Vai trò |
-|------------|-----------------------|---------|
-| Orchestration | Apache Airflow 3.4.1 (`LocalExecutor`) | Điều phối DAG `tmdb_elt_pipeline` hằng ngày, quản lý task extract/load/dbt và theo dõi log |
-| Data Extraction & CLI | Python 3.12, `requests`, `pyarrow`, `PyYAML`, `python-dotenv` | Gọi TMDB API, ghi Parquet nén Snappy, vận hành CLI (`extract`/`load`/`all`/`logs`) và kiểm thử `unittest` |
-| Object Storage (Raw) | MinIO (S3-compatible) | Lưu trữ dữ liệu thô Parquet + manifest `_SUCCESS` và xuất bản ghi vi phạm `quarantine/` |
-| Data Warehouse | PostgreSQL 16, `psycopg2-binary` | Lưu trữ các tầng `bronze`, `silver_*`, `gold_*`, `metadata` và nạp dữ liệu nhanh bằng `COPY` |
-| Transformation | `dbt-core` 1.10.15, `dbt-postgres` 1.10.2 | Biến đổi 27 model SQL qua Silver/Gold, hook ghi transform/DQ và kiểm thử chất lượng dữ liệu |
-| Deployment | Docker Compose | Đóng gói và vận hành đồng bộ MinIO, Airflow DB và Airflow |
+| Component | Technology / Version | Role |
+|-----------|----------------------|------|
+| Orchestration | Apache Airflow 3.4.1 (`LocalExecutor`) | Schedules the daily `tmdb_elt_pipeline` DAG, manages extract/load/dbt tasks, and exposes run logs |
+| Data Extraction & CLI | Python 3.12, `requests`, `pyarrow`, `PyYAML`, `python-dotenv` | Calls TMDB API, writes Snappy-compressed Parquet, powers the CLI (`extract`/`load`/`all`/`logs`), and runs `unittest` |
+| Object Storage (Raw) | MinIO (S3-compatible) | Stores raw Parquet batches with `_SUCCESS` manifests and archives failed DQ records under `quarantine/` |
+| Data Warehouse | PostgreSQL 16, `psycopg2-binary` | Hosts `bronze`, `silver_*`, `gold_*`, and `metadata` schemas with fast `COPY` loading |
+| Transformation | `dbt-core` 1.10.15, `dbt-postgres` 1.10.2 | Runs 27 SQL models across Silver/Gold, `on-run-end` transform/DQ hooks, and data quality tests |
+| Deployment | Docker Compose | Packages and orchestrates MinIO, the Airflow metadata DB, and Airflow |
 
 ---
 
-## 4. Nguồn dữ liệu (Data Sources)
+## 4. Data Sources
 
-Dự án không cung cấp REST API server riêng mà gọi các endpoint công khai của TMDB sau:
+This project does not expose its own REST API server; it consumes the following public TMDB endpoints:
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/genre/movie/list` | Lấy toàn bộ danh mục thể loại phim (`movie_genres`) |
-| `GET` | `/movie/changes` | Lấy danh sách ID phim thay đổi theo cửa sổ ngày |
-| `GET` | `/movie/{id}` | Chi tiết phim kèm `append_to_response=credits,translations,reviews,watch/providers` |
-| `GET` | `/tv/changes` | Lấy danh sách ID chương trình TV thay đổi |
-| `GET` | `/tv/{id}` | Chi tiết TV kèm `append_to_response=credits` |
-| `GET` | `/person/changes` | Lấy danh sách ID nhân sự/diễn viên thay đổi |
-| `GET` | `/person/{id}` | Chi tiết người kèm `append_to_response=combined_credits,images` |
-| `GET` | `https://files.tmdb.org/p/exports/{name}_ids_{MM_DD_YYYY}.json.gz` | Daily ID Exports dùng cho chế độ `full` (`movie`, `tv_series`, `person`) |
+| `GET` | `/genre/movie/list` | Fetches the complete movie genre catalog (`movie_genres`) |
+| `GET` | `/movie/changes` | Lists movie IDs changed within a UTC date window |
+| `GET` | `/movie/{id}` | Movie details with `append_to_response=credits,translations,reviews,watch/providers` |
+| `GET` | `/tv/changes` | Lists TV series IDs changed within a UTC date window |
+| `GET` | `/tv/{id}` | TV series details with `append_to_response=credits` |
+| `GET` | `/person/changes` | Lists person/cast IDs changed within a UTC date window |
+| `GET` | `/person/{id}` | Person details with `append_to_response=combined_credits,images` |
+| `GET` | `https://files.tmdb.org/p/exports/{name}_ids_{MM_DD_YYYY}.json.gz` | Daily ID Exports used in `full` mode (`movie`, `tv_series`, `person`) |
 
 ---
 
-## 5. Cấu trúc dự án (Project Structure)
+## 5. Project Structure
 
 ```text
 tmdb-elt-warehouse/
 ├── dags/
-│   └── tmdb_elt_dag.py                # DAG chính tmdb_elt_pipeline
+│   └── tmdb_elt_dag.py                # Main Airflow DAG: tmdb_elt_pipeline
 ├── dbt_transform/
-│   ├── dbt_project.yml                # Cấu hình schema và materialization
+│   ├── dbt_project.yml                # Schema and materialization configuration
 │   ├── macros/
-│   │   ├── data_quality.sql           # Kết quả và liên kết với transform
-│   │   ├── dq_failures.sql            # Mẫu lỗi và dữ liệu chờ xuất Parquet
-│   │   ├── transform_log.sql          # Trạng thái model theo batch
-│   │   └── generate_schema_name.sql   # Đặt tên schema và đồng bộ batch Silver, Gold
+│   │   ├── data_quality.sql           # DQ result logging and transform linkage
+│   │   ├── dq_failures.sql            # Failure samples and Parquet export staging
+│   │   ├── transform_log.sql          # Model execution tracking per batch
+│   │   └── generate_schema_name.sql   # Custom schema naming and Silver/Gold batch sync
 │   └── models/
-│       ├── staging/                   # 4 model stg_* (silver_stg)
-│       ├── intermediate/              # 7 model int_* (silver_int)
+│       ├── staging/                   # 4 stg_* models (silver_stg)
+│       ├── intermediate/              # 7 int_* models (silver_int)
 │       └── marts/
-│           ├── core/                  # 9 model dim_*, fct_*, bridge_* (gold_core)
-│           └── analytics/             # 7 model mart_*_analytics (gold_analytics)
+│           ├── core/                  # 9 dim_*, fct_*, bridge_* models (gold_core)
+│           └── analytics/             # 7 mart_*_analytics models (gold_analytics)
 ├── src/
-│   ├── cli.py                         # Giao diện dòng lệnh extract / load / all / logs
-│   ├── data_quality.py                # Chạy dbt và lưu lỗi trên MinIO
-│   ├── logger.py                      # Logging UTC JSONL có xoay vòng file
-│   ├── runner.py                      # Lập kế hoạch (DAG) và điều phối pipeline
-│   ├── tasks.py                       # Khởi tạo hạ tầng, chạy extract và load
+│   ├── cli.py                         # CLI entrypoint: extract / load / all / logs
+│   ├── data_quality.py                # dbt DQ runner and MinIO failure archiver
+│   ├── logger.py                      # Rotating UTC JSONL logging
+│   ├── runner.py                      # Execution planning (DAG) and pipeline orchestration
+│   ├── tasks.py                       # Infrastructure init, extract, and load tasks
 │   ├── common/                        # db_client, minio_client, parquet_io
 │   ├── config/
-│   │   ├── ingestion.yaml             # Cấu hình entity, mode, giới hạn phiên, retry
-│   │   └── settings.py                # Đọc .env và kiểm tra cấu hình
+│   │   ├── ingestion.yaml             # Entity, mode, session limit, and retry settings
+│   │   └── settings.py                # .env loader and configuration validation
 │   ├── extract/                       # api_client, extract_tmdb
 │   ├── load/                          # load_bronze, state_store
 │   └── sql/                           # 001_init_metadata_and_targets.sql
-├── tests/                             # Unit tests thuần (unittest, không cần DB/Airflow)
-├── .env.example                       # Biến môi trường mẫu
-├── docker-compose.yml                 # MinIO, Airflow DB, Airflow
-├── Dockerfile.airflow                 # Image Airflow 3.4.1 + Python 3.12 + dbt
-├── requirements.txt                   # Thư viện Python của pipeline
+├── tests/                             # Pure offline unit tests (unittest, no DB/Airflow required)
+├── .env.example                       # Sample environment variables
+├── docker-compose.yml                 # MinIO, Airflow DB, and Airflow services
+├── Dockerfile.airflow                 # Airflow 3.4.1 + Python 3.12 + dbt image
+├── requirements.txt                   # Python pipeline dependencies
 └── README.md
 ```
 
-### Quy ước lập trình (Coding Conventions)
+### Coding Conventions
 
-- **Đặt tên model dbt theo tầng:** `stg_*` (staging), `int_*` (intermediate), `dim_*` / `fct_*` / `bridge_*` (gold core), `mart_*_analytics` (gold analytics).
-- **Tổ chức mã nguồn:** Tách rõ trách nhiệm trong `src/`: `cli.py`, `logger.py`, `runner.py`, `tasks.py`, cùng các package `config/`, `common/`, `extract/`, `load/`, `sql/`.
-- **Logging và retry:** Ghi mỗi sự kiện thành một dòng JSON theo UTC vào `logs/ingestion.log` (Airflow) và `logs/cli/ingestion.log` (CLI). File xoay vòng ở 5 MiB, giữ 5 bản sao. Lần ghi đầu tiên sau nâng cấp chuyển log văn bản cũ sang bản sao .1 theo quy tắc xoay vòng. Retry có backoff cho HTTP, MinIO và PostgreSQL.
-- **Git commit:** Theo định dạng Conventional Commits nhỏ gọn theo từng tác vụ (`feat(scope):`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
-- **Kiểm thử:** Viết test bằng thư viện chuẩn `unittest` trong `tests/` và khai báo `data_tests` (`not_null`, `unique`, `relationships`, `unique_combination_of_columns`) trong các file `*.yml` của dbt.
-
----
-
-## 6. Luồng xử lý dữ liệu (Data Pipeline & Workflow)
-
-### 6.1. Đồng bộ incremental hằng ngày (`source=api`, `mode=incremental`)
-1. `execution_plan` sinh mã đợt (`run_id`) và lập kế hoạch chạy theo danh sách `entities`.
-2. `init_infra` đảm bảo bucket MinIO, schema `bronze` và các bảng `metadata` đã tồn tại.
-3. Với `movie_genres`, pipeline gọi thẳng `/genre/movie/list`. Với `movies`, `tv`, `people`, pipeline đọc mốc watermark từ `metadata.batch_log`, chia cửa sổ tối đa 14 ngày để gọi `/changes`, gộp ID trùng và gọi API chi tiết theo batch 100 ID.
-4. Mỗi batch được ghi thành `part-*.parquet`, đọc lại để kiểm tra schema/số dòng/dung lượng và cập nhật `metadata.file_log`.
-5. Khi xong toàn bộ batch, pipeline ghi manifest `_SUCCESS`, lưu checkpoint JSONB và đánh dấu `metadata.batch_log` là `SUCCESS`.
-6. `load_bronze` đọc danh sách file từ `metadata.file_log` (tự đồng bộ từ `_SUCCESS` nếu chưa có trong DB), nạp bằng `COPY` vào `bronze`, đối soát số dòng, cập nhật `metadata.file_log` (`LOADED`), `metadata.transform_log` (`raw → bronze`) và bật `watermark_applied=true` trên `metadata.batch_log`.
-7. Nếu có ít nhất một batch thực sự được nạp và `stop_after` cho phép, Airflow chạy tiếp từng model `silver_layer` rồi `gold_layer` bằng `dbt build`.
-
-### 6.2. Thu thập toàn bộ (`source=api`, `mode=full`)
-1. Pipeline tải file TMDB Daily ID Exports (`.json.gz`), loại bỏ bản ghi `adult=true`, sắp theo `popularity` giảm dần và đóng băng thành `full_ids.json` + các trang `ids-*.json`.
-2. Fetch chi tiết theo từng batch và ghi `part-*.parquet` lên MinIO.
-3. Phiên dừng khi đạt giới hạn số batch hoặc thời gian đã đặt, khi CLI nhận `SIGINT`/`SIGTERM` hoặc khi Airflow Variable `tmdb_extract_stop=true`.
-4. Pipeline hoàn tất batch hiện tại, ghi `_SUCCESS` cho phần đã tải, cập nhật checkpoint và chuyển sang nạp `bronze` → `silver` → `gold`.
-5. Với `force=false`, phiên mới tiếp tục danh sách còn dở kể cả khi đã sang ngày khác. Khi một entity đã xử lý hết 100% danh sách export (`movies`, `tv`, `people`) hoặc `movie_genres` đã nạp xong tầng Bronze, các phiên `mode=full` tiếp theo với `force=false` sẽ tự động chuyển riêng entity đó sang chế độ `incremental` (`movies`/`tv`/`people` gọi `/changes` từ ngày export hoặc mốc watermark mới nhất; `movie_genres` vẫn làm mới qua `/genre/movie/list` do TMDB không có endpoint changes) và cập nhật watermark sau khi nạp Bronze. Chạy lại cùng `run_id` vẫn dùng checkpoint. Với `force=true`, DAG tải danh sách export mới và chạy lại `full` từ đầu.
-
-### 6.3. Nạp lại từ MinIO (`source=parquet`)
-1. `scan_minio` liệt kê các thư mục có `_SUCCESS` theo phạm vi `scope` (`pending_only`, `specific_runs`, `date_range`, `all`).
-2. `pending_only` chỉ xét các đợt chưa nạp. `all` quét mọi đợt và chỉ nạp lại đợt đã thành công khi bật `replace=true`.
-3. Nếu `dry_run=true`, DAG chỉ liệt kê danh sách mà không ghi dữ liệu; ngược lại tiếp tục `load_bronze` → `silver` → `gold`.
-
-### 6.4. Chạy CLI cục bộ
-1. `python -m src.cli extract` chỉ thực hiện bước API → MinIO (dùng `default_mode` trong `ingestion.yaml`).
-2. `python -m src.cli load` tự quét MinIO và nạp các batch chưa `SUCCESS` vào `bronze`, hoặc nạp đúng `--run-id` cho 1 `--entity`.
-3. `python -m src.cli all` chạy nối tiếp extract và load vào PostgreSQL.
-
-### Quy tắc nghiệp vụ (Business Rules)
-
-- **Chốt đợt bằng `_SUCCESS`:** `load` và `scan_minio` chỉ nhận các thư mục trên MinIO đã có manifest `_SUCCESS`; dữ liệu đang ghi dở không được nạp.
-- **Chống nạp trùng:** Mỗi batch `bronze_<entity>` đã có `status = 'SUCCESS'` trong `metadata.transform_log` (`target_layer = 'bronze'`) sẽ được bỏ qua, trừ khi bật `replace=true` (với nguồn Parquet) hoặc `force=true` (với API incremental). Khi `replace=true`, các dòng downstream của batch đó sẽ bị đánh dấu `STALE`.
-- **Watermark chặt:** Chỉ bật `watermark_applied = true` trên `metadata.batch_log` cho API incremental không chỉ định `start_date`/`end_date` (hoặc Parquet khi bật `update_watermark=yes` và có `end_date`/`synced_date`). Chế độ `full` không đẩy watermark incremental.
-- **Xử lý bản ghi xóa & nội dung người lớn:** HTTP 404 khi gọi API chi tiết ghi `is_deleted=true` (theo `load.append.soft_delete_on_404: true`) để Silver loại khỏi bảng active. Chế độ `full` bỏ qua mọi ID có `adult=true`.
-- **Khử trùng theo ngày:** Ngày snapshot lấy từ `extracted_at` theo UTC; mỗi phim/TV có tối đa một bản ghi mỗi ngày trong `fct_*_daily_snapshot` (bản mới nhất trong ngày đó).
-- **Giới hạn phiên `full`** mặc định không giới hạn số batch hoặc thời lượng. Compose đặt `stop_grace_period: 60s`.
-- **Thay thế batch** dùng `batch_id` và `loaded_at` để phát hiện phiên bản cũ. Với phim và TV, dbt tính lại các bảng intermediate liên quan khi thay batch hoặc nâng cấp bảng theo dõi lần đầu. Gold loại bỏ các snapshot đã mất. Các đợt chỉ thêm mới vẫn chạy incremental.
-- **Quy tắc tính doanh thu/ROI:** `roi = (revenue - budget) / budget`. Khi cộng tổng doanh thu, phải dùng bảng mức 1 dòng/phim (`mart_revenue_analytics` hoặc `mart_movie_analytics`), tránh nối với thể loại gây tính trùng.
-- **Ràng buộc cờ CLI:** Truyền `--run-id` cho `load` hoặc `all` bắt buộc kèm đúng 1 `--entity`; lệnh `extract` không chấp nhận `--run-id`.
-- **Thứ tự điều phối:** Khi chạy `load` mà không có batch mới nào được nạp, DAG bỏ qua Silver và Gold.
+- **dbt model naming by layer:** `stg_*` (staging), `int_*` (intermediate), `dim_*` / `fct_*` / `bridge_*` (gold core), `mart_*_analytics` (gold analytics).
+- **Source code layout:** Clear separation of concerns in `src/` with `cli.py`, `logger.py`, `runner.py`, and `tasks.py`, plus packages `config/`, `common/`, `extract/`, `load/`, and `sql/`.
+- **Logging and retries:** Writes one UTC JSON event per line to `logs/ingestion.log` (Airflow) and `logs/cli/ingestion.log` (CLI), rotating at 5 MiB with 5 backups. On the first write after upgrade, legacy plain-text logs roll over to `.1`. HTTP, MinIO, and PostgreSQL calls use backoff retries.
+- **Git commits:** Small, task-scoped Conventional Commits (`feat(scope):`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
+- **Testing:** Standard-library `unittest` suites under `tests/` and dbt `data_tests` (`not_null`, `unique`, `relationships`, `unique_combination_of_columns`) declared in dbt YAML files.
 
 ---
 
-## 7. Mô hình hóa dữ liệu (Data Modeling)
+## 6. Data Pipeline & Workflow
 
-### 7.1. Schema `metadata` (6 bảng)
+### 6.1. Daily Incremental Sync (`source=api`, `mode=incremental`)
+1. `execution_plan` generates a `run_id` and builds the execution plan for the configured `entities`.
+2. `init_infra` ensures the MinIO bucket, `bronze` schema, and `metadata` tables exist.
+3. For `movie_genres`, the pipeline calls `/genre/movie/list` directly. For `movies`, `tv`, and `people`, it reads the watermark from `metadata.batch_log`, splits windows into at most 14 days for `/changes`, deduplicates IDs, and fetches detail endpoints in batches of 100 IDs.
+4. Each batch is written to `part-*.parquet`, read back to verify schema, row count, and file size, and recorded in `metadata.file_log`.
+5. Once all batches finish, the pipeline writes the `_SUCCESS` manifest, saves the JSONB checkpoint, and marks `metadata.batch_log` as `SUCCESS`.
+6. `load_bronze` reads the file list from `metadata.file_log` (auto-syncing from `_SUCCESS` if missing in the DB), loads rows into `bronze` via `COPY`, reconciles row counts, updates `metadata.file_log` (`LOADED`) and `metadata.transform_log` (`raw → bronze`), and sets `watermark_applied=true` in `metadata.batch_log`.
+7. If at least one new batch was loaded and `stop_after` permits, Airflow proceeds to execute each `silver_layer` model followed by `gold_layer` via `dbt build`.
+
+### 6.2. Full Backfill (`source=api`, `mode=full`)
+1. The pipeline downloads TMDB Daily ID Exports (`.json.gz`), filters out `adult=true` records, sorts by descending `popularity`, and freezes the list into `full_ids.json` plus `ids-*.json` pages.
+2. Detail records are fetched in batches and written as `part-*.parquet` files on MinIO.
+3. A session stops gracefully when reaching configured batch/duration limits, receiving `SIGINT`/`SIGTERM` in CLI mode, or detecting Airflow Variable `tmdb_extract_stop=true`.
+4. The pipeline finishes the in-flight batch, writes `_SUCCESS` for completed files, persists the checkpoint, and proceeds through `bronze` → `silver` → `gold`.
+5. With `force=false`, subsequent runs resume the remaining ID list even across UTC day boundaries. Once an entity finishes 100% of its export list (`movies`, `tv`, `people`) or `movie_genres` finishes loading into Bronze, future `mode=full` runs with `force=false` automatically transition that entity to `incremental` (`movies`/`tv`/`people` call `/changes` from the export date or latest watermark; `movie_genres` refreshes via `/genre/movie/list` since TMDB exposes no changes endpoint) and advance its watermark after loading Bronze. Rerunning the same `run_id` still uses its checkpoint. With `force=true`, the DAG downloads fresh export files and restarts `full` from scratch.
+
+### 6.3. MinIO Replay (`source=parquet`)
+1. `scan_minio` lists directories containing `_SUCCESS` matching the selected `scope` (`pending_only`, `specific_runs`, `date_range`, `all`).
+2. `pending_only` selects only unloaded batches. `all` scans every batch and reloads previously succeeded batches only when `replace=true`.
+3. If `dry_run=true`, the DAG prints the matched batches without writing data; otherwise it proceeds through `load_bronze` → `silver` → `gold`.
+
+### 6.4. Local CLI Execution
+1. `python -m src.cli extract` performs only the API → MinIO step (using `default_mode` in `ingestion.yaml`).
+2. `python -m src.cli load` auto-scans MinIO and loads batches not yet marked `SUCCESS` into `bronze`, or loads an explicit `--run-id` for a single `--entity`.
+3. `python -m src.cli all` runs extract followed by load into PostgreSQL.
+
+### Business Rules
+
+- **Manifest sealing (`_SUCCESS`):** `load` and `scan_minio` only accept MinIO prefixes containing a `_SUCCESS` manifest; partially written batches are ignored.
+- **Duplicate-load protection:** Any `bronze_<entity>` batch with `status = 'SUCCESS'` in `metadata.transform_log` (`target_layer = 'bronze'`) is skipped unless `replace=true` (Parquet source) or `force=true` (incremental API). When `replace=true`, downstream rows from that batch are marked `STALE`.
+- **Strict watermark advancement:** `watermark_applied = true` is set in `metadata.batch_log` only for API incremental runs without explicit `start_date`/`end_date` overrides (or Parquet runs with `update_watermark=yes` and an `end_date`/`synced_date`). `full` mode never advances the incremental watermark.
+- **Deleted & adult content handling:** HTTP 404 responses on detail calls set `is_deleted=true` (per `load.append.soft_delete_on_404: true`) so Silver filters them out of active tables. `full` mode skips all IDs flagged `adult=true`.
+- **Daily deduplication:** Snapshot dates derive from UTC `extracted_at`; each movie/TV show has at most one record per day in `fct_*_daily_snapshot` (the latest snapshot for that UTC date).
+- **Default `full` limits:** Batch count and duration limits are unbounded by default. Docker Compose sets `stop_grace_period: 60s`.
+- **Batch replacement:** Uses `batch_id` and `loaded_at` to detect superseded versions. For movies and TV, dbt recomputes affected intermediate tables during batch replacement or initial tracker upgrade, and Gold prunes dropped snapshots. Append-only batches continue running incrementally.
+- **Revenue/ROI calculation:** `roi = (revenue - budget) / budget`. Always aggregate revenue from one-row-per-movie tables (`mart_revenue_analytics` or `mart_movie_analytics`) instead of joining genres to prevent double counting.
+- **CLI flag constraints:** Passing `--run-id` to `load` or `all` requires exactly one `--entity`; `extract` does not accept `--run-id`.
+- **Orchestration guard:** When `load` ingests zero new batches, the DAG skips Silver and Gold transformations.
+
+---
+
+## 7. Data Modeling
+
+### 7.1. `metadata` Schema (6 Tables)
 
 ```mermaid
 erDiagram
@@ -207,71 +207,71 @@ erDiagram
     batch_log o|--o{ data_quality_failures : source_batch_id
 ```
 
-Khi nâng cấp từ 4 bảng cũ, hãy sao lưu metadata và đợi các task đang chạy kết thúc. Lần khởi tạo đầu tiên chuyển các bảng gốc và 4 bảng theo dõi batch của Silver sang `metadata_legacy`, rồi nhập dữ liệu vào 3 bảng mới trong cùng một giao dịch PostgreSQL. Nếu có lỗi, PostgreSQL hoàn tác toàn bộ giao dịch. Các lần khởi tạo sau bỏ qua những bảng đã chuyển.
+When upgrading from the legacy 4-table layout, back up metadata and wait for running tasks to finish. Initial bootstrap moves the original tables and 4 Silver batch-tracking tables into `metadata_legacy` and migrates data into the 3 new tables inside a single PostgreSQL transaction (rolling back completely on error). Subsequent bootstrap runs skip already migrated tables.
 
-Checkpoint của từng phase nằm trong `batch_log.checkpoint`. Chỉ các mốc có trong `pipeline_watermarks` cũ được đánh dấu `watermark_applied`. File chưa nạp giữ trạng thái `PENDING` hoặc `EXTRACTED`. Dung lượng file cũ chưa biết được ghi là 0. Lịch sử các model dbt chưa có trong 4 bảng Silver sẽ được ghi từ lần build thành công tiếp theo.
+Per-phase checkpoints live in `batch_log.checkpoint`. Only watermarks present in the legacy `pipeline_watermarks` table are marked `watermark_applied`. Unloaded files retain `PENDING` or `EXTRACTED` status, unknown legacy file sizes default to `0`, and dbt models absent from the legacy Silver tables begin recording history from their next successful build.
 
-**`metadata.batch_log`** (quản lý đợt extract, watermark, checkpoint JSONB và retry)
+**`metadata.batch_log`** (tracks extract batches, watermarks, JSONB checkpoints, and retries)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `batch_id` | `TEXT` | Khóa chính dạng `{entity}:{run_id}` (VD: `movies:tmdb_20261223`) |
-| `run_id` | `TEXT` | Mã đợt chạy, khớp đường dẫn MinIO và cột `bronze.*.batch_id` (`UNIQUE(entity_name, run_id)`) |
-| `source_name` | `TEXT` | Tên nguồn (`tmdb`) |
-| `entity_name` | `TEXT` | Tên entity (`movie_genres`, `movies`, `tv`, `people`) |
+| `batch_id` | `TEXT` | Primary key formatted as `{entity}:{run_id}` (e.g., `movies:tmdb_20261223`) |
+| `run_id` | `TEXT` | Run identifier matching the MinIO path and `bronze.*.batch_id` (`UNIQUE(entity_name, run_id)`) |
+| `source_name` | `TEXT` | Source system name (`tmdb`) |
+| `entity_name` | `TEXT` | Entity name (`movie_genres`, `movies`, `tv`, `people`) |
 | `source_type` | `TEXT` | `api_incremental`, `api_full_export`, `api_full_refresh`, `parquet_sync`, `legacy_bronze` |
-| `extract_mode` | `TEXT` | `incremental` hoặc `full` |
-| `watermark_start`, `watermark_end` | `TIMESTAMPTZ` | Cửa sổ ngày UTC của đợt |
-| `watermark_applied` | `BOOLEAN` | `TRUE` chỉ sau khi Load Bronze thành công và `update_watermark=true` |
-| `checkpoint` | `JSONB` | Trạng thái resume (`change_list`, `detail_fetch`, hoặc `full_ids` kèm `offset`, `has_remaining_ids`) |
+| `extract_mode` | `TEXT` | `incremental` or `full` |
+| `watermark_start`, `watermark_end` | `TIMESTAMPTZ` | UTC date window for the batch |
+| `watermark_applied` | `BOOLEAN` | `TRUE` only after Bronze load succeeds with `update_watermark=true` |
+| `checkpoint` | `JSONB` | Resume state (`change_list`, `detail_fetch`, or `full_ids` with `offset` and `has_remaining_ids`) |
 | `status` | `TEXT` | `RUNNING`, `SUCCESS`, `STOPPED`, `FAILED` |
-| `total_records`, `total_files`, `total_bytes` | `BIGINT`, `INT`, `BIGINT` | Tổng số dòng, số file Parquet và dung lượng của batch |
-| `retry_count` | `INT` | Số lần chạy lại batch từng `FAILED` |
-| `started_at`, `finished_at` | `TIMESTAMPTZ` | Thời điểm bắt đầu / kết thúc |
-| `error_message` | `TEXT` | Thông báo lỗi gần nhất (nếu `FAILED`) |
+| `total_records`, `total_files`, `total_bytes` | `BIGINT`, `INT`, `BIGINT` | Total rows, Parquet file count, and byte size for the batch |
+| `retry_count` | `INT` | Number of retries after a `FAILED` state |
+| `started_at`, `finished_at` | `TIMESTAMPTZ` | Batch start and completion timestamps |
+| `error_message` | `TEXT` | Most recent error message (when `FAILED`) |
 
-**`metadata.file_log`** (quản lý chi tiết từng file Parquet trên MinIO)
+**`metadata.file_log`** (tracks individual Parquet files in MinIO)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `file_id` | `BIGSERIAL` | Khóa chính tự tăng |
-| `batch_id` | `TEXT` | Khóa ngoại tham chiếu `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
-| `bucket_name`, `object_path` | `TEXT` | Bucket và đường dẫn file `part-*.parquet` trên MinIO (`UNIQUE`) |
-| `file_number` | `INT` | Thứ tự file trong batch (`UNIQUE(batch_id, file_number)`) |
-| `row_count` | `BIGINT` | Số bản ghi trong file |
-| `soft_deleted_count` | `INT` | Số bản ghi HTTP 404 (đánh dấu xóa) |
-| `file_size_bytes` | `BIGINT` | Dung lượng file Parquet (bytes) |
-| `schema_version` | `INT` | Phiên bản schema Parquet (mặc định `1`) |
+| `file_id` | `BIGSERIAL` | Auto-incrementing primary key |
+| `batch_id` | `TEXT` | Foreign key referencing `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
+| `bucket_name`, `object_path` | `TEXT` | Bucket and `part-*.parquet` object path in MinIO (`UNIQUE`) |
+| `file_number` | `INT` | File sequence number within the batch (`UNIQUE(batch_id, file_number)`) |
+| `row_count` | `BIGINT` | Number of records in the file |
+| `soft_deleted_count` | `INT` | Number of HTTP 404 soft-deleted records |
+| `file_size_bytes` | `BIGINT` | Parquet file size in bytes |
+| `schema_version` | `INT` | Parquet schema version (defaults to `1`) |
 | `status` | `TEXT` | `PENDING`, `EXTRACTED`, `LOADED`, `FAILED` |
-| `created_at`, `updated_at` | `TIMESTAMPTZ` | Thời điểm tạo / cập nhật |
+| `created_at`, `updated_at` | `TIMESTAMPTZ` | Creation and update timestamps |
 
-**`metadata.transform_log`** (quản lý toàn bộ luồng `raw → bronze → silver → gold`)
+**`metadata.transform_log`** (tracks lineage across `raw → bronze → silver → gold`)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `transform_id` | `BIGSERIAL` | Khóa chính tự tăng |
-| `batch_id` | `TEXT` | Khóa ngoại tham chiếu `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
-| `model_name` | `TEXT` | Tên model (`bronze_<entity>`, `stg_*`, `int_*`, `dim_*`, `fct_*`, `bridge_*`, `mart_*`) |
-| `source_layer`, `target_layer` | `TEXT` | Lớp nguồn/đích (`raw`, `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`) |
-| `source_loaded_at` | `TIMESTAMPTZ` | Mốc `MAX(bronze.loaded_at)` để phát hiện batch bị replace |
-| `last_invocation_id` | `UUID` | Lần dbt gần nhất ghi trạng thái transform này. Có thể NULL với Bronze và lịch sử cũ |
-| `input_records`, `output_records`, `inserted_records`, `updated_records`, `rejected_records` | `BIGINT` | Số dòng đầu vào, đầu ra, chèn, cập nhật, bị loại |
+| `transform_id` | `BIGSERIAL` | Auto-incrementing primary key |
+| `batch_id` | `TEXT` | Foreign key referencing `metadata.batch_log(batch_id)` (`ON DELETE CASCADE`) |
+| `model_name` | `TEXT` | Model name (`bronze_<entity>`, `stg_*`, `int_*`, `dim_*`, `fct_*`, `bridge_*`, `mart_*`) |
+| `source_layer`, `target_layer` | `TEXT` | Source/target layers (`raw`, `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`) |
+| `source_loaded_at` | `TIMESTAMPTZ` | `MAX(bronze.loaded_at)` marker used to detect replaced batches |
+| `last_invocation_id` | `UUID` | Latest dbt invocation that wrote this transform record (nullable for Bronze and legacy history) |
+| `input_records`, `output_records`, `inserted_records`, `updated_records`, `rejected_records` | `BIGINT` | Row counts for input, output, inserts, updates, and rejections |
 | `status` | `TEXT` | `PENDING`, `RUNNING`, `SUCCESS`, `FAILED`, `STALE` |
-| `started_at`, `finished_at` | `TIMESTAMPTZ` | Thời điểm bắt đầu / kết thúc |
-| `error_message` | `TEXT` | Thông báo lỗi (nếu `FAILED`) |
+| `started_at`, `finished_at` | `TIMESTAMPTZ` | Transform start and completion timestamps |
+| `error_message` | `TEXT` | Error message (when `FAILED`) |
 
-### 7.2. Schema `bronze` (4 bảng: `movie_genres`, `movies`, `tv`, `people`)
+### 7.2. `bronze` Schema (4 Tables: `movie_genres`, `movies`, `tv`, `people`)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `id` | `BIGINT` | ID gốc từ TMDB |
-| `payload` | `JSONB` | Dữ liệu JSON gốc trả về từ API |
-| `is_deleted` | `BOOLEAN` | `TRUE` nếu API chi tiết trả HTTP 404 |
-| `batch_id` | `TEXT` | Mã đợt (`run_id`) |
-| `extracted_at` | `TIMESTAMPTZ` | Thời điểm trích xuất (UTC) |
-| `loaded_at` | `TIMESTAMPTZ` | Thời điểm nạp vào PostgreSQL |
+| `id` | `BIGINT` | Original TMDB entity ID |
+| `payload` | `JSONB` | Raw JSON payload returned by the API |
+| `is_deleted` | `BOOLEAN` | `TRUE` when the detail API returns HTTP 404 |
+| `batch_id` | `TEXT` | Batch identifier (`run_id`) |
+| `extracted_at` | `TIMESTAMPTZ` | Extraction timestamp (UTC) |
+| `loaded_at` | `TIMESTAMPTZ` | PostgreSQL load timestamp |
 
-### 7.3. Quan hệ Star Schema (`gold_core`)
+### 7.3. Star Schema Relationships (`gold_core`)
 
 ```mermaid
 erDiagram
@@ -285,39 +285,39 @@ erDiagram
     dim_person ||--o{ bridge_movie_cast : "person_key"
 ```
 
-- `dim_movie`, `dim_tv`, `dim_genre`, `dim_person` theo SCD Type 1 (chỉ giữ bản ghi còn active sau khi lọc 404; `dim_person` có thêm `is_inferred_member` bổ sung từ cast của phim).
-- `dim_date` sinh lịch liên tục từ `1870-01-01` đến hiện tại + 10 năm.
-- `fct_movie_daily_snapshot` và `fct_tv_daily_snapshot` là incremental merge/upsert theo `(movie_key/tv_key, snapshot_date_key)`.
+- `dim_movie`, `dim_tv`, `dim_genre`, and `dim_person` use SCD Type 1 (retaining only active records after filtering HTTP 404s; `dim_person` includes `is_inferred_member` for cast members inferred from movies).
+- `dim_date` generates a continuous calendar from `1870-01-01` through 10 years beyond the current date.
+- `fct_movie_daily_snapshot` and `fct_tv_daily_snapshot` run incremental merge/upsert keyed on `(movie_key/tv_key, snapshot_date_key)`.
 
-### 7.4. Bảng báo cáo (`gold_analytics`)
+### 7.4. Reporting Marts (`gold_analytics`)
 
-| Bảng | Mức chi tiết (grain) | Mục đích phân tích |
-|------|----------------------|--------------------|
-| `mart_movie_analytics` | 1 phim | So sánh độ phổ biến, điểm và lượt đánh giá gần nhất |
-| `mart_genre_analytics` | 1 phim × 1 thể loại | Đếm số lượng phim theo thể loại, năm phát hành |
-| `mart_rating_analytics` | 1 phim × 1 thể loại | So sánh điểm trung bình theo từng thể loại |
-| `mart_revenue_analytics` | 1 phim | Ngân sách, doanh thu, lợi nhuận, ROI và cờ đủ dữ liệu |
-| `mart_tv_analytics` | 1 chương trình TV | Số mùa, số tập và trung bình tập mỗi mùa |
-| `mart_people_analytics` | 1 người × 1 phim | Tra cứu phim tham gia, vai diễn và hồ sơ diễn viên |
-| `mart_cast_analytics` | 1 người × 1 phim | Tìm diễn viên thường xuất hiện trong phim điểm cao |
+| Table | Grain | Analytical Purpose |
+|-------|-------|--------------------|
+| `mart_movie_analytics` | 1 movie | Compare latest popularity, rating, and vote count |
+| `mart_genre_analytics` | 1 movie × 1 genre | Count movies by genre and release year |
+| `mart_rating_analytics` | 1 movie × 1 genre | Compare average ratings across genres |
+| `mart_revenue_analytics` | 1 movie | Budget, revenue, profit, ROI, and completeness flags |
+| `mart_tv_analytics` | 1 TV series | Season counts, episode counts, and average episodes per season |
+| `mart_people_analytics` | 1 person × 1 movie | Filmography lookup, roles, and cast profiles |
+| `mart_cast_analytics` | 1 person × 1 movie | Identify actors appearing frequently in high-rated films |
 
 ---
 
-## 8. Chất lượng dữ liệu & Kiểm thử (Data Quality & Testing)
+## 8. Data Quality & Testing
 
-### Khung ghi nhận Data Quality (`metadata.data_quality_*`)
+### Data Quality Tracking Framework (`metadata.data_quality_*`)
 
-Task `init_infra` áp dụng DDL trong `src/sql/001_init_metadata_and_targets.sql` cho cả kho mới và kho đã có dữ liệu. Cần khởi tạo trước khi chạy dbt. Hai hook `on-run-end` lần lượt ghi transform và kết quả test.
+Task `init_infra` applies the DDL in `src/sql/001_init_metadata_and_targets.sql` for both fresh and existing warehouses and must run before dbt. Two `on-run-end` hooks persist transform lineage and test outcomes:
 
-| Bảng | Dữ liệu được lưu |
-|---|---|
-| `metadata.data_quality_results` | Một dòng cho mỗi cặp `invocation_id, test_unique_id`, gồm trạng thái, phiên bản rule, tham số, cột, ngưỡng, số vi phạm, SQL và thời gian kiểm tra. Dùng `airflow_run_id` để gom các task cùng DAG run. Retry có invocation mới. |
-| `metadata.data_quality_failures` | Tối đa 100 mẫu mỗi kết quả. `record_key` và `raw_data` dùng JSONB. `source_batch_id` có thể NULL nếu model không giữ batch nguồn. |
-| `metadata.data_quality_transforms` | Liên kết từng kết quả với các transform thành công cùng model và invocation, kèm mốc `source_loaded_at`. Chạy riêng `dbt test` hoặc build không xử lý batch mới sẽ không có liên kết mới. |
+| Table | Stored Data |
+|-------|-------------|
+| `metadata.data_quality_results` | One row per `(invocation_id, test_unique_id)` recording status, rule version, parameters, column, threshold, failure count, SQL, and timestamp. Use `airflow_run_id` to group tasks from the same DAG run; retries produce new invocations. |
+| `metadata.data_quality_failures` | Up to 100 sample rows per result with JSONB `record_key` and `raw_data`. `source_batch_id` is nullable if the model does not retain batch provenance. |
+| `metadata.data_quality_transforms` | Links each DQ result to successful transforms matching the same model and invocation alongside `source_loaded_at`. Standalone `dbt test` runs or builds without new batches add no new links. |
 
-Quy tắc được quản lý trong YAML của dbt. Mặc định dùng ID test của dbt và phiên bản `1`. Khi sửa quy tắc, giữ ổn định `config.meta.rule_id` và tăng `config.meta.rule_version`. Với `stg_movies`, R01 kiểm tra ID trên mọi dòng. R02 kiểm tra tiêu đề, R03 kiểm tra điểm từ 0 đến 10, R04 kiểm tra số lượt vote không âm và R05 kiểm tra điểm khác NULL trên các phim chưa bị xóa. R03 bỏ qua điểm NULL để R05 xử lý. R04 chỉ xét số lượt vote đã biết.
+Rules are defined in dbt YAML files, defaulting to the dbt test ID and version `1`. When modifying a rule, keep `config.meta.rule_id` stable and bump `config.meta.rule_version`. For `stg_movies`, `R01` checks IDs across all rows, while `R02` checks title, `R03` validates rating in `[0, 10]`, `R04` validates non-negative vote counts, and `R05` checks non-null ratings on active movies. `R03` ignores NULL ratings so `R05` owns them; `R04` evaluates known vote counts only.
 
-`evaluated_rows` lấy từ model khi chạy hook, có xét điều kiện lọc của test. `failure_count` do dbt trả về. Với kiểm tra duy nhất, đơn vị là nhóm khóa trùng. Không cộng số vi phạm để suy ra số phim lỗi. Khi tổng hợp, đếm kết quả trước khi nối bảng mẫu hoặc bảng liên kết để tránh nhân số liệu.
+`evaluated_rows` is queried from the model during the hook (respecting test filters). `failure_count` comes from dbt; for uniqueness tests it counts duplicate key groups rather than individual rows. Avoid summing failure counts across rules to infer total bad movies, and aggregate results before joining sample or link tables to prevent fan-out.
 
 ```sql
 SELECT invocation_id, airflow_run_id, max(executed_at) AS last_test,
@@ -337,29 +337,29 @@ WHERE r.status IN ('FAIL','WARN','ERROR')
 ORDER BY r.result_id DESC LIMIT 100;
 ```
 
-### Kiểm thử tự động & xuất dữ liệu vi phạm (Quarantine)
+### Automated Testing & Quarantine Archival
 
-Chạy toàn bộ bộ unit test offline (không cần PostgreSQL, MinIO hay image Airflow):
+Run the full offline unit test suite (requires no PostgreSQL, MinIO, or Airflow image):
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-Chạy riêng từng nhóm (`test_cli_and_plan`, `test_extract`, `test_logger`):
+Run targeted test modules (`test_cli_and_plan`, `test_extract`, `test_logger`):
 
 ```powershell
 python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
 ```
 
-Airflow chạy `dbt build` qua `src.data_quality`. Để kiểm tra Silver và Gold độc lập, ghi kết quả vào PostgreSQL và xuất dữ liệu vi phạm sang MinIO, dùng lệnh sau.
+Airflow invokes `dbt build` through `src.data_quality`. To test Silver and Gold standalone, persist results in PostgreSQL, and export failing rows to MinIO:
 
 ```powershell
 docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_quality test --project-dir /opt/tmdb/dbt_transform --profiles-dir /opt/tmdb/dbt_transform --target-path /tmp/dbt_target/dq_check --log-path /tmp/dbt_logs/dq_check
 ```
 
-Chạy trực tiếp `dbt test` vẫn ghi kết quả và mẫu vào PostgreSQL. Khi dùng `src.data_quality`, hook chạy lại SQL của các test có vi phạm để lấy dữ liệu tại thời điểm kết thúc, lưu tạm vào `dq_work.failed_<result_id>` rồi xuất Parquet có cột `raw_data` dạng chuỗi JSON. Với test unique, file chứa các nhóm trùng do test trả về. Tránh ghi đồng thời vào model đang kiểm tra. Nếu số dòng xuất khác số vi phạm, hệ thống báo lỗi và giữ bảng tạm để điều tra.
+Running `dbt test` directly still logs results and sample rows in PostgreSQL. When run via `src.data_quality`, the hook re-executes failed test SQL at completion time, stages rows into `dq_work.failed_<result_id>`, and exports Parquet files with JSON-encoded `raw_data` strings (for uniqueness tests, the file stores duplicate groups returned by the test). Avoid concurrent writes to models under test. If exported row counts differ from `failure_count`, an error is raised and the staging table is retained for investigation.
 
-Đường dẫn MinIO có dạng `quarantine/<model>/dt=<ngày UTC>/invocation_id=<uuid>/rule_id=<rule>/failures.parquet`. Sau khi kiểm tra kích thước file, hệ thống cập nhật `failure_path` và xóa bảng tạm trong cùng giao dịch. Nếu MinIO gián đoạn, dùng UUID trong `data_quality_results` để thử lại các file chưa xuất.
+MinIO quarantine paths follow `quarantine/<model>/dt=<UTC date>/invocation_id=<uuid>/rule_id=<rule>/failures.parquet`. After verifying file size, `failure_path` is updated and the staging table is dropped in the same transaction. If MinIO is temporarily unavailable, retry unexported files using the invocation UUID from `data_quality_results`:
 
 ```powershell
 docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_quality archive --invocation-id <UUID>
@@ -367,16 +367,16 @@ docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_qualit
 
 ---
 
-## 9. Cài đặt & Cấu hình (Installation & Configuration)
+## 9. Installation & Configuration
 
-### Yêu cầu môi trường
+### Prerequisites
 
-- Docker và Docker Compose
-- PostgreSQL >= 16 (dịch vụ `airflow-db` trong Compose chỉ lưu metadata Airflow; cần tạo sẵn database đích cho kho dữ liệu, ví dụ `tmdb_warehouse`, với tài khoản có quyền tạo schema và bảng)
+- Docker and Docker Compose
+- PostgreSQL >= 16 (the `airflow-db` Compose service only stores Airflow metadata; create a target warehouse database such as `tmdb_warehouse` with a user permitted to create schemas and tables)
 - TMDB API Read Access Token
-- Python 3.12 (nếu chạy CLI hoặc kiểm thử cục bộ)
+- Python 3.12 (for local CLI runs or unit testing)
 
-### Cài đặt
+### Installation
 
 ```powershell
 git clone https://github.com/phamminhtoan-de/tmdb-elt-warehouse.git
@@ -384,7 +384,7 @@ cd tmdb-elt-warehouse
 Copy-Item .env.example .env
 ```
 
-Nếu chạy CLI cục bộ:
+For local CLI usage:
 
 ```powershell
 python -m venv .venv
@@ -392,9 +392,9 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-### Cấu hình biến môi trường
+### Environment Configuration
 
-Điền các giá trị trong `.env` (tham khảo `.env.example`):
+Populate `.env` using `.env.example` as a reference:
 
 ```env
 API_BASE_URL=https://api.themoviedb.org/3
@@ -423,7 +423,7 @@ AIRFLOW_FERNET_KEY=<fernet_key>
 AIRFLOW_JWT_SECRET=<jwt_secret>
 ```
 
-Có thể sinh nhanh `AIRFLOW_FERNET_KEY` và `AIRFLOW_JWT_SECRET`:
+Generate `AIRFLOW_FERNET_KEY` and `AIRFLOW_JWT_SECRET` quickly:
 
 ```powershell
 python -c "import base64, secrets; print('AIRFLOW_FERNET_KEY=' + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()); print('AIRFLOW_JWT_SECRET=' + secrets.token_hex(32))"
@@ -431,38 +431,38 @@ python -c "import base64, secrets; print('AIRFLOW_FERNET_KEY=' + base64.urlsafe_
 
 ---
 
-## 10. Hướng dẫn chạy & Giám sát (Execution & Monitoring)
+## 10. Execution & Monitoring
 
-### Cách 1: Chạy qua Apache Airflow + Docker Compose (Khuyến nghị)
+### Option 1: Apache Airflow + Docker Compose (Recommended)
 
 ```powershell
 docker compose config --quiet
 docker compose up -d --build
 ```
 
-1. Mở Airflow tại <http://localhost:8080>, bật DAG `tmdb_elt_pipeline` (lịch chạy mặc định `0 0 * * *` UTC).
-2. Trigger DAG với JSON mẫu:
+1. Open Airflow at <http://localhost:8080> and enable DAG `tmdb_elt_pipeline` (default schedule: `0 0 * * *` UTC).
+2. Trigger the DAG with a sample config:
 
 ```json
 {"source": "api", "mode": "incremental", "entities": ["movie_genres", "movies"], "stop_after": "gold"}
 ```
 
-3. Kiểm tra file `_SUCCESS` trên MinIO Console (<http://localhost:9001>) và trạng thái nạp trong `metadata.transform_log` (`target_layer = 'bronze'`).
+3. Verify the `_SUCCESS` manifest in the MinIO Console (<http://localhost:9001>) and check load status in `metadata.transform_log` (`target_layer = 'bronze'`).
 
-### Cách 2: Chạy trực tiếp qua CLI cục bộ
+### Option 2: Local CLI
 
-Chỉ chạy đến tầng Bronze:
+Local CLI commands run up to the Bronze layer:
 
-| Lệnh | Chức năng |
-|------|-----------|
-| `python -m src.cli extract [--entity <e>]` | Extract từ TMDB ra MinIO |
-| `python -m src.cli load [--entity <e>]` | Tự quét MinIO, nạp các batch chưa `SUCCESS` |
-| `python -m src.cli load --entity <e> --run-id <id1,id2>` | Nạp đúng các `run_id` chỉ định |
-| `python -m src.cli all [--entity <e>] [--run-id <id>]` | Chạy nối tiếp extract và load |
+| Command | Description |
+|---------|-------------|
+| `python -m src.cli extract [--entity <e>]` | Extracts from TMDB to MinIO |
+| `python -m src.cli load [--entity <e>]` | Auto-scans MinIO and loads pending batches |
+| `python -m src.cli load --entity <e> --run-id <id1,id2>` | Loads only the specified `run_id` values |
+| `python -m src.cli all [--entity <e>] [--run-id <id>]` | Runs extract followed by load |
 
-### Giám sát & Nhật ký (Monitoring & Logging)
+### Monitoring & Logging
 
-Chạy từ thư mục gốc dự án để xem chung log ingestion của Airflow và CLI. Lệnh `logs` chỉ đọc hai file log hiện tại, không chạy pipeline. Dùng `Ctrl+C` để ngừng theo dõi.
+Run from the repository root to view Airflow and CLI ingestion logs together. The `logs` command only reads the two active log files without triggering the pipeline; press `Ctrl+C` to stop following.
 
 ```bash
 python -m src.cli logs -f
@@ -472,21 +472,21 @@ python -m src.cli logs --level ERROR
 python -m src.cli logs --run-id a8f1c2
 ```
 
-- Terminal hiển thị giờ Việt Nam (UTC+7). Mặc định, lệnh hiển thị 30 sự kiện gần nhất sau khi lọc. Dùng `--tail 0 -f` để chỉ xem các sự kiện mới. Đặt biến môi trường `NO_COLOR` để tắt màu.
-- Mỗi phiên có mã ngắn `run`. Bộ lọc `--run-id` nhận mã ngắn, `run_id` đầy đủ hoặc `dag_run_id`. Dùng ID đầy đủ để phân biệt các mã ngắn trùng nhau. Với Airflow, `run_id` dùng mã phiên DAG. Khi nạp lại dữ liệu cũ, `batch_id` xác định đợt dữ liệu gốc.
-- Console hiển thị batch đầu tiên, mỗi 10 batch và tiến độ cuối. Tốc độ tính theo số ID thực sự xử lý trong phiên. File JSON Lines ghi từng batch và traceback khi có lỗi. `STOPPED` là dừng có kiểm soát. `FAILED` là lỗi.
-- Với Airflow, `SUMMARY` của từng task ghi thời lượng riêng. Khi các task load thành công, `SUMMARY | bronze` ghi tổng số dòng và thời gian từ lúc bắt đầu task load đầu tiên tới lúc kết thúc task cuối cùng. Log scheduler và dbt vẫn xem trong Airflow.
-- Compose gắn trực tiếp `dags/`, `src/` và các model, macro, test, cấu hình dbt vào Airflow ở chế độ chỉ đọc. Áp dụng thay đổi mount lần đầu bằng `docker compose up -d --no-deps airflow`. Khi đổi thư viện Python hoặc package dbt, chạy `docker compose up -d --build airflow`.
+- Terminal timestamps display in Vietnam time (`UTC+7`). By default, the command shows the latest 30 matching events; pass `--tail 0 -f` to stream only new events, or set `NO_COLOR` to disable ANSI colors.
+- Each session has a short `run` code. `--run-id` accepts the short code, full `run_id`, or `dag_run_id` (use the full ID to disambiguate colliding short codes). Airflow uses the DAG run ID; during replays, `batch_id` identifies the original batch.
+- Console output prints the first batch, every 10th batch, and final progress, measuring throughput by IDs actually processed in the session. JSON Lines logs record every batch and full error tracebacks (`STOPPED` = controlled stop, `FAILED` = error).
+- In Airflow, each task's `SUMMARY` reports its own duration. Once load tasks succeed, `SUMMARY | bronze` logs total rows and elapsed time from the earliest load task start to the latest load task finish. Scheduler and dbt logs remain available in Airflow.
+- Docker Compose mounts `dags/`, `src/`, and dbt models/macros/tests/config read-only into Airflow. Apply initial mount changes with `docker compose up -d --no-deps airflow`; rebuild after Python dependency or dbt package changes with `docker compose up -d --build airflow`.
 
 ---
 
-## 11. Kết quả & Hướng phát triển (Results & Future Improvements)
+## 11. Results & Future Improvements
 
-### Kết quả đầu ra
+### Results & Output
 
-- Kho dữ liệu đầu-cuối vận hành hoàn chỉnh giữa **MinIO (`tmdb-raw`)** và **PostgreSQL** với đầy đủ các schema: `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics` và `metadata` (6 bảng vận hành & chất lượng dữ liệu).
-- **27 model dbt** hoàn thiện từ làm sạch JSONB, khử trùng theo ngày đến Star Schema và **7 bảng báo cáo OBT** (`gold_analytics`), đi kèm cơ chế xuất dữ liệu vi phạm dạng Parquet lên `quarantine/` trên MinIO và bộ unit test offline bằng `unittest`.
-- Ví dụ truy vấn 10 phim có ROI cao nhất:
+- Complete end-to-end data warehouse operating between **MinIO (`tmdb-raw`)** and **PostgreSQL** across `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`, and `metadata` (6 operational and DQ tables).
+- **27 dbt models** covering JSONB flattening, daily deduplication, Star Schema modeling, and **7 OBT reporting marts** (`gold_analytics`), backed by MinIO Parquet `quarantine/` archival and offline `unittest` coverage.
+- Sample query returning the top 10 movies by ROI:
 
 ```sql
 SELECT title, release_year, budget, revenue, profit, round(roi * 100, 2) AS roi_pct
@@ -496,17 +496,17 @@ ORDER BY roi DESC, movie_id
 LIMIT 10;
 ```
 
-### Hướng phát triển tiếp theo
+### Future Improvements
 
-- **Thiết lập CI/CD trên GitHub Actions**: Tự động chạy `unittest`, kiểm tra cú pháp DAG và biên dịch/test dbt khi có Pull Request.
-- **Kết nối BI Dashboard & xuất bản dbt Docs**: Tích hợp trực tiếp các bảng `gold_analytics` với Metabase / Apache Superset / Power BI và tự động publish tài liệu dbt Docs.
-- **Mở rộng cảnh báo vận hành**: Bổ sung webhook alert (Slack/Discord) khi task Airflow thất bại hoặc xuất hiện lỗi `FAIL`/`ERROR` trong `metadata.data_quality_results`.
+- **GitHub Actions CI/CD:** Automatically run `unittest`, DAG syntax checks, and dbt compilation/tests on pull requests.
+- **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
+- **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
 
 ---
 
-## 12. Tài liệu tham khảo & Tác giả (References & Author)
+## 12. References & Author
 
-### Tài liệu tham khảo
+### References
 
 - [TMDB API Documentation](https://developer.themoviedb.org/docs/getting-started)
 - [TMDB Daily ID Exports](https://developer.themoviedb.org/docs/daily-id-exports)
@@ -514,6 +514,6 @@ LIMIT 10;
 - [dbt Core Documentation](https://docs.getdbt.com/docs/introduction)
 - [MinIO Documentation](https://min.io/docs/minio/container/index.html)
 
-### Tác giả
+### Author
 
-- **Tác giả:** Toan Pham (`phamminhtoan318@gmail.com`)
+- **Author:** Toan Pham ([@phamminhtoan-de](https://github.com/phamminhtoan-de) · phamminhtoan318@gmail.com)
