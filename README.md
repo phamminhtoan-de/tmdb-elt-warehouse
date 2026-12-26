@@ -367,6 +367,10 @@ docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_qualit
 
 ---
 
+### Regression checks
+
+[CI](.github/workflows/ci.yml) runs the offline tests and three dbt builds in a disposable `tmdb_ci` database. Synthetic movie and TV batches cover publication, deletion and reactivation without API keys.
+
 ## 9. Installation & Configuration
 
 ### Prerequisites
@@ -498,7 +502,6 @@ LIMIT 10;
 
 ### Future Improvements
 
-- **GitHub Actions CI/CD:** Automatically run `unittest`, DAG syntax checks, and dbt compilation/tests on pull requests.
 - **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
 - **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
 
