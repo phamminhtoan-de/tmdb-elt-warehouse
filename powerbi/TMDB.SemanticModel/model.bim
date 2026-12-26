@@ -202,6 +202,14 @@
               ]
             }
           }
+        ],
+        "measures": [
+          {
+            "name": "Films",
+            "expression": "COUNTROWS ( 'Insights' )",
+            "formatString": "#,0",
+            "lineageTag": "0e0415e2-40e3-568f-afaf-02ba7a11226b"
+          }
         ]
       }
     ],
