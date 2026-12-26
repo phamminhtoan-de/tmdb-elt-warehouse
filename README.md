@@ -13,6 +13,27 @@
 
 **[Power BI · Film ratings & reach](powerbi/README.md)** — [Download the populated demo](powerbi/demo/TMDB.pbix) or open the editable project to connect PostgreSQL.
 
+**How do the films score when each vote has equal weight?** The unfiltered Power BI demo uses 110 synthetic rows from the embedded `Insights` table. Sample checked on 2026-12-26.
+
+| Films | Votes | Weighted rating | Languages |
+| ---: | ---: | ---: | ---: |
+| 110 | 591,941 | 6.53 | 8 |
+
+<details>
+<summary>Reproduce the result in DAX Query View</summary>
+
+```dax
+EVALUATE
+ROW (
+    "Films", [Films],
+    "Votes", [Votes],
+    "Weighted rating", [Weighted rating],
+    "Languages", [Languages]
+)
+```
+
+</details>
+
 ## 1. Overview
 
 - **Project Name:** TMDB ELT Warehouse
