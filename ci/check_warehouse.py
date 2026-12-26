@@ -58,3 +58,5 @@ if __name__ == "__main__":
         verify(cursor, True, [20250101])
         load(cursor, 2, True)
         verify(cursor, False, [20250101])
+        load(cursor, 3, False)
+        verify(cursor, True, [20250101, 20250103])
