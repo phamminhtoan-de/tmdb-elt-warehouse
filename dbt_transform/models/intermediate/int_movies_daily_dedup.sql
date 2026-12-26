@@ -24,13 +24,6 @@ with ranked as (
     )
     {% endif %}
 
-),
-
-active_movies as (
-
-    select movie_id
-    from {{ ref('int_movies_latest') }}
-
 )
 
 select
@@ -46,7 +39,5 @@ select
     r.extracted_at,
     r.loaded_at
 from ranked r
-inner join active_movies a
-    on r.movie_id = a.movie_id
 where r.rn = 1
   and not r.is_deleted

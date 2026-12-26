@@ -183,7 +183,7 @@ tmdb-elt-warehouse/
 - **Manifest sealing (`_SUCCESS`):** `load` and `scan_minio` only accept MinIO prefixes containing a `_SUCCESS` manifest; partially written batches are ignored.
 - **Duplicate-load protection:** Any `bronze_<entity>` batch with `status = 'SUCCESS'` in `metadata.transform_log` (`target_layer = 'bronze'`) is skipped unless `replace=true` (Parquet source) or `force=true` (incremental API). When `replace=true`, downstream rows from that batch are marked `STALE`.
 - **Strict watermark advancement:** `watermark_applied = true` is set in `metadata.batch_log` only for API incremental runs without explicit `start_date`/`end_date` overrides (or Parquet runs with `update_watermark=yes` and an `end_date`/`synced_date`). `full` mode never advances the incremental watermark.
-- **Deleted & adult content handling:** HTTP 404 responses on detail calls set `is_deleted=true` (per `load.append.soft_delete_on_404: true`) so Silver filters them out of active tables. `full` mode skips all IDs flagged `adult=true`.
+- **Deleted & adult content handling:** HTTP 404 responses on detail calls set `is_deleted=true` (per `load.append.soft_delete_on_404: true`) so Silver filters them out of active tables. Daily facts retain prior dates. A deletion as the last event of a UTC day removes only that day’s observation. Movie and TV dimensions retain the last known attributes with `is_active=false`, and current reporting marts exclude inactive titles. After upgrading, run `dbt run --full-refresh` once in `dbt_transform` to restore previously pruned dates from retained Bronze data. `full` mode skips all IDs flagged `adult=true`.
 - **Daily deduplication:** Snapshot dates derive from UTC `extracted_at`; each movie/TV show has at most one record per day in `fct_*_daily_snapshot` (the latest snapshot for that UTC date).
 - **Default `full` limits:** Batch count and duration limits are unbounded by default. Docker Compose sets `stop_grace_period: 60s`.
 - **Batch replacement:** Uses `batch_id` and `loaded_at` to detect superseded versions. For movies and TV, dbt recomputes affected intermediate tables during batch replacement or initial tracker upgrade, and Gold prunes dropped snapshots. Append-only batches continue running incrementally.
@@ -345,10 +345,10 @@ Run the full offline unit test suite (requires no PostgreSQL, MinIO, or Airflow 
 python -m unittest discover -s tests -v
 ```
 
-Run targeted test modules (`test_cli_and_plan`, `test_extract`, `test_logger`):
+Run targeted test modules (`test_cli_and_plan`, `test_extract`):
 
 ```powershell
-python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
+python -m unittest tests.test_cli_and_plan tests.test_extract -v
 ```
 
 Airflow invokes `dbt build` through `src.data_quality`. To test Silver and Gold standalone, persist results in PostgreSQL, and export failing rows to MinIO:
@@ -366,6 +366,10 @@ docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_qualit
 ```
 
 ---
+
+### Regression checks
+
+[CI](.github/workflows/ci.yml) runs the offline tests and three dbt builds in a disposable `tmdb_ci` database. Synthetic movie and TV batches cover publication, deletion and reactivation without API keys.
 
 ## 9. Installation & Configuration
 
@@ -498,7 +502,6 @@ LIMIT 10;
 
 ### Future Improvements
 
-- **GitHub Actions CI/CD:** Automatically run `unittest`, DAG syntax checks, and dbt compilation/tests on pull requests.
 - **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
 - **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
 

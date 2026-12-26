@@ -35,3 +35,4 @@ inner join {{ ref('dim_movie') }} m
     on f.movie_key = m.movie_key
 left join {{ ref('dim_date') }} d
     on f.release_date_key = d.date_key
+where m.is_active
