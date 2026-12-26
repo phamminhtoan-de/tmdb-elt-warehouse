@@ -156,7 +156,7 @@ class TestExtract(unittest.TestCase):
         table, _ = load_validated_parquet_table(raw_bytes)
         self.assertEqual(table.schema, PARQUET_SCHEMA)
 
-    def test_full_refreshes_next_day_only_after_finishing_the_previous_export(self):
+    def test_full_resumes_across_days_then_switches_to_changes(self):
         cfg = load_ingestion_config()
         cfg["extract"]["full"]["max_batches_per_run"] = 1
         cfg["extract"]["checkpoint"]["detail_batch_size"] = 1
@@ -170,10 +170,14 @@ class TestExtract(unittest.TestCase):
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 1)
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 0)
             export.assert_called_once()
-            self.assertEqual(run("next", "2026-12-10")["processed_in_run"], 1)
-            self.assertEqual(run("again", "2026-12-10")["processed_in_run"], 0)
-            self.assertEqual(export.call_count, 2)
-            self.assertEqual([ep for ep, _ in api.calls], ["/movie/1", "/movie/2", "/movie/3"])
+            result = run("next", "2026-12-10")
+            self.assertEqual(result["effective_mode"], "incremental")
+            self.assertEqual(result["window_start_date"], date(2026, 12, 8))
+            self.assertEqual(result["window_end_date"], date(2026, 12, 10))
+            self.assertEqual(result["load_ids"], ["first", "resume", "next"])
+            export.assert_called_once()
+            self.assertEqual([ep for ep, _ in api.calls],
+                             ["/movie/1", "/movie/2", "/movie/changes", "/movie/550"])
 
     def test_full_fallback_to_yesterday_does_not_repeat_on_same_day(self):
         cfg = load_ingestion_config()
