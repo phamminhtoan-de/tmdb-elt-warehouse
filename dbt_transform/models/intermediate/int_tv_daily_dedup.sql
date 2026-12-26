@@ -24,13 +24,6 @@ with ranked as (
     )
     {% endif %}
 
-),
-
-active_tv as (
-
-    select tv_id
-    from {{ ref('int_tv_latest') }}
-
 )
 
 select
@@ -45,7 +38,5 @@ select
     r.extracted_at,
     r.loaded_at
 from ranked r
-inner join active_tv a
-    on r.tv_id = a.tv_id
 where r.rn = 1
   and not r.is_deleted

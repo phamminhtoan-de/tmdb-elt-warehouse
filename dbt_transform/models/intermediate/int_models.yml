@@ -34,7 +34,7 @@ models:
           - not_null
 
   - name: int_tv_daily_dedup
-    description: "Snapshot cuối ngày (1 dòng / tv_id / snapshot_date) chỉ giữ các TV show còn tồn tại trong int_tv_latest."
+    description: "Snapshot cuối ngày (1 dòng / tv_id / snapshot_date) giữ các ngày hợp lệ trước khi bị xóa."
     data_tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:
