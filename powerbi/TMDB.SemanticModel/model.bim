@@ -221,6 +221,12 @@
             "expression": "DIVIDE ( SUMX ( 'Insights', 'Insights'[Rating] * 'Insights'[VoteCount] ), [Votes] )",
             "formatString": "0.00",
             "lineageTag": "331e0a61-5c29-5054-bb40-1fbacf168a40"
+          },
+          {
+            "name": "Languages",
+            "expression": "DISTINCTCOUNT ( 'Insights'[Language] )",
+            "formatString": "#,0",
+            "lineageTag": "aed15718-28eb-5f55-bfb8-e7e650563052"
           }
         ]
       }
