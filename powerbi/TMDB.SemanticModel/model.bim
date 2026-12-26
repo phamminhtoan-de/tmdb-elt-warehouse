@@ -5,7 +5,26 @@
     "culture": "en-US",
     "defaultPowerBIDataSourceVersion": "powerBI_V3",
     "sourceQueryCulture": "en-US",
-    "expressions": [],
+    "expressions": [
+      {
+        "name": "UseDemo",
+        "kind": "m",
+        "expression": "true meta [IsParameterQuery=true, Type=\"Logical\", IsParameterQueryRequired=true]",
+        "lineageTag": "dc5de3ea-5d71-523c-bec0-e2059fc476bb"
+      },
+      {
+        "name": "ServerName",
+        "kind": "m",
+        "expression": "\"localhost:5432\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "e396f573-162f-5a4f-b7d1-569a700ae729"
+      },
+      {
+        "name": "DatabaseName",
+        "kind": "m",
+        "expression": "\"tmdb_warehouse\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "4b414ef3-30f9-58ec-b346-7ae7b75fca25"
+      }
+    ],
     "tables": [
       {
         "name": "Insights",
@@ -63,7 +82,7 @@
               "type": "m",
               "expression": [
                 "let",
-                "    Data = #table(",
+                "    Data = if UseDemo then #table(",
                 "        {\"Year\", \"Language\", \"Film\", \"Rating\", \"VoteCount\"}, {",
                 "        {\"2015\", \"en\", \"Jade Light\", 6.6, 8604},",
                 "        {\"2015\", \"en\", \"Mango Light\", 5.2, 5622},",
@@ -175,9 +194,9 @@
                 "        {\"2025\", \"pt\", \"Golden Bay\", 8.3, 10683},",
                 "        {\"2025\", \"hi\", \"Rain Bay\", 7.7, 9210},",
                 "        {\"2025\", \"zh\", \"Azure Bay\", 6.7, 3031}",
-                "    }),",
+                "    }) else PostgreSQL.Database(ServerName, DatabaseName, [Query=\"select release_year::text as \"\"Year\"\", coalesce(original_language, 'unknown') as \"\"Language\"\",#(lf)       title || ' · ' || movie_id::text as \"\"Film\"\", vote_average::float8 as \"\"Rating\"\",#(lf)       vote_count::bigint as \"\"VoteCount\"\"#(lf)from gold_analytics.mart_movie_analytics#(lf)where release_year is not null and vote_count > 0 and vote_average is not null\"]),",
                 "    Typed = Table.TransformColumnTypes(Data, {{\"Year\", type text}, {\"Language\", type text}, {\"Film\", type text}, {\"Rating\", type number}, {\"VoteCount\", Int64.Type}}),",
-                "    Result = Table.AddColumn(Typed, \"Origin\", each \"DEMO   /   Synthetic data\", type text)",
+                "    Result = Table.AddColumn(Typed, \"Origin\", each if UseDemo then \"DEMO   /   Synthetic data\" else \"GOLD   /   PostgreSQL\", type text)",
                 "in",
                 "    Result"
               ]
