@@ -209,6 +209,12 @@
             "expression": "COUNTROWS ( 'Insights' )",
             "formatString": "#,0",
             "lineageTag": "0e0415e2-40e3-568f-afaf-02ba7a11226b"
+          },
+          {
+            "name": "Votes",
+            "expression": "SUM ( 'Insights'[VoteCount] )",
+            "formatString": "#,0",
+            "lineageTag": "b07e8a4c-2d94-58a6-b04b-10a76be9eb2e"
           }
         ]
       }
