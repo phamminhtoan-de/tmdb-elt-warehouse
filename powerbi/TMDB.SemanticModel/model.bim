@@ -1,0 +1,246 @@
+{
+  "name": "TMDB",
+  "compatibilityLevel": 1601,
+  "model": {
+    "culture": "en-US",
+    "defaultPowerBIDataSourceVersion": "powerBI_V3",
+    "sourceQueryCulture": "en-US",
+    "expressions": [
+      {
+        "name": "UseDemo",
+        "kind": "m",
+        "expression": "true meta [IsParameterQuery=true, Type=\"Logical\", IsParameterQueryRequired=true]",
+        "lineageTag": "dc5de3ea-5d71-523c-bec0-e2059fc476bb"
+      },
+      {
+        "name": "ServerName",
+        "kind": "m",
+        "expression": "\"localhost:5432\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "e396f573-162f-5a4f-b7d1-569a700ae729"
+      },
+      {
+        "name": "DatabaseName",
+        "kind": "m",
+        "expression": "\"tmdb_warehouse\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "4b414ef3-30f9-58ec-b346-7ae7b75fca25"
+      }
+    ],
+    "tables": [
+      {
+        "name": "Insights",
+        "lineageTag": "582cb49c-cf52-5a91-900a-f34cc0e5bada",
+        "columns": [
+          {
+            "name": "Year",
+            "dataType": "string",
+            "sourceColumn": "Year",
+            "summarizeBy": "none",
+            "lineageTag": "e8e05d94-d791-58b1-9a50-c279346b0bd1"
+          },
+          {
+            "name": "Language",
+            "dataType": "string",
+            "sourceColumn": "Language",
+            "summarizeBy": "none",
+            "lineageTag": "fb217639-f9e8-5143-951d-ebf22dacb744"
+          },
+          {
+            "name": "Film",
+            "dataType": "string",
+            "sourceColumn": "Film",
+            "summarizeBy": "none",
+            "lineageTag": "ca810a8f-6124-57d6-8a37-d2b54efade54"
+          },
+          {
+            "name": "Rating",
+            "dataType": "double",
+            "sourceColumn": "Rating",
+            "summarizeBy": "none",
+            "lineageTag": "2134c149-2af5-5ac1-b64c-c58e3b23734e"
+          },
+          {
+            "name": "VoteCount",
+            "dataType": "int64",
+            "sourceColumn": "VoteCount",
+            "summarizeBy": "none",
+            "lineageTag": "a022f06c-04cf-5eb1-8c68-e3d1c4f91815"
+          },
+          {
+            "name": "Origin",
+            "dataType": "string",
+            "sourceColumn": "Origin",
+            "summarizeBy": "none",
+            "isHidden": true,
+            "lineageTag": "011d06d5-c87d-5425-80c9-456758ec5f09"
+          }
+        ],
+        "measures": [
+          {
+            "name": "Films",
+            "expression": "COUNTROWS ( 'Insights' )",
+            "formatString": "#,0",
+            "lineageTag": "0e0415e2-40e3-568f-afaf-02ba7a11226b"
+          },
+          {
+            "name": "Votes",
+            "expression": "SUM ( 'Insights'[VoteCount] )",
+            "formatString": "#,0",
+            "lineageTag": "b07e8a4c-2d94-58a6-b04b-10a76be9eb2e"
+          },
+          {
+            "name": "Weighted rating",
+            "expression": "DIVIDE ( SUMX ( 'Insights', 'Insights'[Rating] * 'Insights'[VoteCount] ), [Votes] )",
+            "formatString": "0.00",
+            "lineageTag": "331e0a61-5c29-5054-bb40-1fbacf168a40"
+          },
+          {
+            "name": "Languages",
+            "expression": "DISTINCTCOUNT ( 'Insights'[Language] )",
+            "formatString": "#,0",
+            "lineageTag": "aed15718-28eb-5f55-bfb8-e7e650563052"
+          },
+          {
+            "name": "Data source",
+            "expression": "CALCULATE ( SELECTEDVALUE ( 'Insights'[Origin], \"No rows\" ), REMOVEFILTERS ( 'Insights' ) )",
+            "lineageTag": "8f6a87a6-48c5-58c0-a93b-d2b8517a577d"
+          }
+        ],
+        "partitions": [
+          {
+            "name": "Insights",
+            "mode": "import",
+            "source": {
+              "type": "m",
+              "expression": [
+                "let",
+                "    Data = if UseDemo then #table(",
+                "        {\"Year\", \"Language\", \"Film\", \"Rating\", \"VoteCount\"}, {",
+                "        {\"2015\", \"en\", \"Jade Light\", 6.6, 8604},",
+                "        {\"2015\", \"en\", \"Mango Light\", 5.2, 5622},",
+                "        {\"2015\", \"en\", \"Coral Light\", 7.0, 7843},",
+                "        {\"2015\", \"es\", \"River Light\", 7.6, 8226},",
+                "        {\"2015\", \"fr\", \"Stone Light\", 7.7, 2131},",
+                "        {\"2015\", \"ko\", \"Olive Light\", 7.4, 1637},",
+                "        {\"2015\", \"ja\", \"Atlas Light\", 5.3, 7572},",
+                "        {\"2015\", \"pt\", \"Golden Light\", 6.4, 3203},",
+                "        {\"2015\", \"hi\", \"Rain Light\", 6.2, 735},",
+                "        {\"2015\", \"zh\", \"Azure Light\", 5.5, 10585},",
+                "        {\"2016\", \"en\", \"Jade Wind\", 5.2, 5894},",
+                "        {\"2016\", \"en\", \"Mango Wind\", 6.6, 9290},",
+                "        {\"2016\", \"en\", \"Coral Wind\", 7.2, 1210},",
+                "        {\"2016\", \"es\", \"River Wind\", 7.1, 5943},",
+                "        {\"2016\", \"fr\", \"Stone Wind\", 5.4, 2443},",
+                "        {\"2016\", \"ko\", \"Olive Wind\", 6.8, 6660},",
+                "        {\"2016\", \"ja\", \"Atlas Wind\", 5.5, 6207},",
+                "        {\"2016\", \"pt\", \"Golden Wind\", 6.3, 6684},",
+                "        {\"2016\", \"hi\", \"Rain Wind\", 6.3, 9520},",
+                "        {\"2016\", \"zh\", \"Azure Wind\", 5.0, 3148},",
+                "        {\"2017\", \"en\", \"Jade Valley\", 5.2, 2537},",
+                "        {\"2017\", \"en\", \"Mango Valley\", 6.9, 844},",
+                "        {\"2017\", \"en\", \"Coral Valley\", 7.8, 9107},",
+                "        {\"2017\", \"es\", \"River Valley\", 7.5, 4751},",
+                "        {\"2017\", \"fr\", \"Stone Valley\", 5.3, 4228},",
+                "        {\"2017\", \"ko\", \"Olive Valley\", 7.7, 898},",
+                "        {\"2017\", \"ja\", \"Atlas Valley\", 6.5, 4024},",
+                "        {\"2017\", \"pt\", \"Golden Valley\", 8.2, 6496},",
+                "        {\"2017\", \"hi\", \"Rain Valley\", 6.1, 8405},",
+                "        {\"2017\", \"zh\", \"Azure Valley\", 5.2, 9784},",
+                "        {\"2018\", \"en\", \"Jade Tide\", 7.8, 8474},",
+                "        {\"2018\", \"en\", \"Mango Tide\", 6.6, 3356},",
+                "        {\"2018\", \"en\", \"Coral Tide\", 7.7, 4917},",
+                "        {\"2018\", \"es\", \"River Tide\", 6.7, 3234},",
+                "        {\"2018\", \"fr\", \"Stone Tide\", 7.8, 2502},",
+                "        {\"2018\", \"ko\", \"Olive Tide\", 6.0, 333},",
+                "        {\"2018\", \"ja\", \"Atlas Tide\", 7.1, 4008},",
+                "        {\"2018\", \"pt\", \"Golden Tide\", 5.2, 2874},",
+                "        {\"2018\", \"hi\", \"Rain Tide\", 6.3, 4325},",
+                "        {\"2018\", \"zh\", \"Azure Tide\", 6.1, 3008},",
+                "        {\"2019\", \"en\", \"Jade Road\", 7.6, 1021},",
+                "        {\"2019\", \"en\", \"Mango Road\", 7.8, 737},",
+                "        {\"2019\", \"en\", \"Coral Road\", 6.1, 5568},",
+                "        {\"2019\", \"es\", \"River Road\", 6.6, 9240},",
+                "        {\"2019\", \"fr\", \"Stone Road\", 6.7, 9950},",
+                "        {\"2019\", \"ko\", \"Olive Road\", 5.0, 362},",
+                "        {\"2019\", \"ja\", \"Atlas Road\", 7.6, 1997},",
+                "        {\"2019\", \"pt\", \"Golden Road\", 5.6, 6125},",
+                "        {\"2019\", \"hi\", \"Rain Road\", 6.4, 10191},",
+                "        {\"2019\", \"zh\", \"Azure Road\", 5.8, 4957},",
+                "        {\"2020\", \"en\", \"Jade Trail\", 7.3, 286},",
+                "        {\"2020\", \"en\", \"Mango Trail\", 7.7, 5708},",
+                "        {\"2020\", \"en\", \"Coral Trail\", 6.1, 9371},",
+                "        {\"2020\", \"es\", \"River Trail\", 6.2, 269},",
+                "        {\"2020\", \"fr\", \"Stone Trail\", 7.1, 5403},",
+                "        {\"2020\", \"ko\", \"Olive Trail\", 6.6, 187},",
+                "        {\"2020\", \"ja\", \"Atlas Trail\", 7.5, 1265},",
+                "        {\"2020\", \"pt\", \"Golden Trail\", 7.0, 7323},",
+                "        {\"2020\", \"hi\", \"Rain Trail\", 7.2, 245},",
+                "        {\"2020\", \"zh\", \"Azure Trail\", 6.9, 8045},",
+                "        {\"2021\", \"en\", \"Jade House\", 6.0, 8741},",
+                "        {\"2021\", \"en\", \"Mango House\", 5.5, 6708},",
+                "        {\"2021\", \"en\", \"Coral House\", 7.1, 787},",
+                "        {\"2021\", \"es\", \"River House\", 6.4, 4579},",
+                "        {\"2021\", \"fr\", \"Stone House\", 5.6, 2207},",
+                "        {\"2021\", \"ko\", \"Olive House\", 7.9, 3880},",
+                "        {\"2021\", \"ja\", \"Atlas House\", 6.1, 5270},",
+                "        {\"2021\", \"pt\", \"Golden House\", 5.5, 7822},",
+                "        {\"2021\", \"hi\", \"Rain House\", 6.6, 8382},",
+                "        {\"2021\", \"zh\", \"Azure House\", 5.0, 10363},",
+                "        {\"2022\", \"en\", \"Jade Hill\", 5.4, 5457},",
+                "        {\"2022\", \"en\", \"Mango Hill\", 5.3, 3633},",
+                "        {\"2022\", \"en\", \"Coral Hill\", 7.7, 9595},",
+                "        {\"2022\", \"es\", \"River Hill\", 7.5, 3904},",
+                "        {\"2022\", \"fr\", \"Stone Hill\", 7.1, 7826},",
+                "        {\"2022\", \"ko\", \"Olive Hill\", 6.9, 4454},",
+                "        {\"2022\", \"ja\", \"Atlas Hill\", 8.2, 1843},",
+                "        {\"2022\", \"pt\", \"Golden Hill\", 6.9, 534},",
+                "        {\"2022\", \"hi\", \"Rain Hill\", 5.2, 6883},",
+                "        {\"2022\", \"zh\", \"Azure Hill\", 7.7, 9587},",
+                "        {\"2023\", \"en\", \"Jade Sky\", 7.6, 4329},",
+                "        {\"2023\", \"en\", \"Mango Sky\", 6.7, 6894},",
+                "        {\"2023\", \"en\", \"Coral Sky\", 5.7, 6416},",
+                "        {\"2023\", \"es\", \"River Sky\", 5.4, 10332},",
+                "        {\"2023\", \"fr\", \"Stone Sky\", 6.5, 4046},",
+                "        {\"2023\", \"ko\", \"Olive Sky\", 6.4, 4977},",
+                "        {\"2023\", \"ja\", \"Atlas Sky\", 7.3, 5951},",
+                "        {\"2023\", \"pt\", \"Golden Sky\", 5.9, 3750},",
+                "        {\"2023\", \"hi\", \"Rain Sky\", 6.8, 4582},",
+                "        {\"2023\", \"zh\", \"Azure Sky\", 7.1, 6170},",
+                "        {\"2024\", \"en\", \"Jade Spring\", 7.2, 8474},",
+                "        {\"2024\", \"en\", \"Mango Spring\", 8.1, 5152},",
+                "        {\"2024\", \"en\", \"Coral Spring\", 5.6, 10920},",
+                "        {\"2024\", \"es\", \"River Spring\", 7.1, 6635},",
+                "        {\"2024\", \"fr\", \"Stone Spring\", 7.2, 7663},",
+                "        {\"2024\", \"ko\", \"Olive Spring\", 5.0, 6649},",
+                "        {\"2024\", \"ja\", \"Atlas Spring\", 6.5, 8860},",
+                "        {\"2024\", \"pt\", \"Golden Spring\", 8.3, 5216},",
+                "        {\"2024\", \"hi\", \"Rain Spring\", 7.0, 8699},",
+                "        {\"2024\", \"zh\", \"Azure Spring\", 6.5, 7331},",
+                "        {\"2025\", \"en\", \"Jade Bay\", 6.3, 7041},",
+                "        {\"2025\", \"en\", \"Mango Bay\", 6.0, 4806},",
+                "        {\"2025\", \"en\", \"Coral Bay\", 7.3, 3832},",
+                "        {\"2025\", \"es\", \"River Bay\", 5.1, 7336},",
+                "        {\"2025\", \"fr\", \"Stone Bay\", 6.7, 852},",
+                "        {\"2025\", \"ko\", \"Olive Bay\", 6.0, 9452},",
+                "        {\"2025\", \"ja\", \"Atlas Bay\", 5.6, 685},",
+                "        {\"2025\", \"pt\", \"Golden Bay\", 8.3, 10683},",
+                "        {\"2025\", \"hi\", \"Rain Bay\", 7.7, 9210},",
+                "        {\"2025\", \"zh\", \"Azure Bay\", 6.7, 3031}",
+                "    }) else PostgreSQL.Database(ServerName, DatabaseName, [Query=\"select release_year::text as \"\"Year\"\", coalesce(original_language, 'unknown') as \"\"Language\"\",#(lf)       title || ' · ' || movie_id::text as \"\"Film\"\", vote_average::float8 as \"\"Rating\"\",#(lf)       vote_count::bigint as \"\"VoteCount\"\"#(lf)from gold_analytics.mart_movie_analytics#(lf)where release_year is not null and vote_count > 0 and vote_average is not null\"]),",
+                "    Typed = Table.TransformColumnTypes(Data, {{\"Year\", type text}, {\"Language\", type text}, {\"Film\", type text}, {\"Rating\", type number}, {\"VoteCount\", Int64.Type}}),",
+                "    Result = Table.AddColumn(Typed, \"Origin\", each if UseDemo then \"DEMO   /   Synthetic data\" else \"GOLD   /   PostgreSQL\", type text)",
+                "in",
+                "    Result"
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "annotations": [
+      {
+        "name": "__PBI_TimeIntelligenceEnabled",
+        "value": "0"
+      }
+    ]
+  }
+}

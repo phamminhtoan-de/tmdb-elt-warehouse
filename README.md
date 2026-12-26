@@ -11,6 +11,8 @@
 
 ---
 
+**[Power BI · Film ratings & reach](powerbi/README.md)** — Open `powerbi/TMDB.pbip` and refresh with synthetic demo data or connect to PostgreSQL.
+
 ## 1. Overview
 
 - **Project Name:** TMDB ELT Warehouse
@@ -502,7 +504,7 @@ LIMIT 10;
 
 ### Future Improvements
 
-- **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
+- **Reporting and documentation:** Schedule refreshes for the [Power BI report](powerbi/README.md) and publish dbt docs automatically.
 - **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
 
 ---
