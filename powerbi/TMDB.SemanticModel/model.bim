@@ -227,6 +227,11 @@
             "expression": "DISTINCTCOUNT ( 'Insights'[Language] )",
             "formatString": "#,0",
             "lineageTag": "aed15718-28eb-5f55-bfb8-e7e650563052"
+          },
+          {
+            "name": "Data source",
+            "expression": "CALCULATE ( SELECTEDVALUE ( 'Insights'[Origin], \"No rows · Refresh\" ), REMOVEFILTERS ( 'Insights' ) )",
+            "lineageTag": "8f6a87a6-48c5-58c0-a93b-d2b8517a577d"
           }
         ]
       }
