@@ -215,6 +215,12 @@
             "expression": "SUM ( 'Insights'[VoteCount] )",
             "formatString": "#,0",
             "lineageTag": "b07e8a4c-2d94-58a6-b04b-10a76be9eb2e"
+          },
+          {
+            "name": "Weighted rating",
+            "expression": "DIVIDE ( SUMX ( 'Insights', 'Insights'[Rating] * 'Insights'[VoteCount] ), [Votes] )",
+            "formatString": "0.00",
+            "lineageTag": "331e0a61-5c29-5054-bb40-1fbacf168a40"
           }
         ]
       }
