@@ -345,10 +345,10 @@ Run the full offline unit test suite (requires no PostgreSQL, MinIO, or Airflow 
 python -m unittest discover -s tests -v
 ```
 
-Run targeted test modules (`test_cli_and_plan`, `test_extract`, `test_logger`):
+Run targeted test modules (`test_cli_and_plan`, `test_extract`):
 
 ```powershell
-python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
+python -m unittest tests.test_cli_and_plan tests.test_extract -v
 ```
 
 Airflow invokes `dbt build` through `src.data_quality`. To test Silver and Gold standalone, persist results in PostgreSQL, and export failing rows to MinIO:
