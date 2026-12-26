@@ -28,3 +28,15 @@ select release_year::text as "Year", coalesce(original_language, 'unknown') as "
 from gold_analytics.mart_movie_analytics
 where release_year is not null and vote_count > 0 and vote_average is not null
 ```
+
+## Rebuild the bundled sample
+
+From the repository root, use an isolated Python 3.12 environment. The helper targets this single-page report and the literal demo rows in its Power Query expression. It never connects to the server.
+
+```sh
+python -m pip install pbix-mcp==0.9.154 pbixray==0.15.6
+python powerbi/build_demo.py
+python powerbi/check_demo.py
+```
+
+The check compares cached rows, DAX definitions and visual bindings. Open the result in Power BI Desktop to verify rendering. Only commit the generated synthetic sample. Save warehouse copies outside the repository.
