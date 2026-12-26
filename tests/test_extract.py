@@ -179,15 +179,18 @@ class TestExtract(unittest.TestCase):
             self.assertEqual([ep for ep, _ in api.calls],
                              ["/movie/1", "/movie/2", "/movie/changes", "/movie/550"])
 
-    def test_full_fallback_to_yesterday_does_not_repeat_on_same_day(self):
+    def test_full_fallback_reuses_yesterdays_export_and_fetches_changes(self):
         cfg = load_ingestion_config()
         storage, store, api = FakeMinioStorage(), InMemoryStateStore(), FakeApiClient()
         unavailable = requests.HTTPError(response=MagicMock(status_code=404))
         with patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=[unavailable, [(1, 5)]]) as export:
             for run_id in ("a", "b"):
-                extract_entity("movies", run_id, "2026-12-08", cfg, api, store, None, "full", storage)
+                result = extract_entity("movies", run_id, "2026-12-08", cfg, api, store, None, "full", storage)
         self.assertEqual(export.call_count, 2)
-        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(result["effective_mode"], "incremental")
+        self.assertEqual(result["window_start_date"], date(2026, 12, 7))
+        self.assertEqual(result["window_end_date"], date(2026, 12, 8))
+        self.assertEqual([ep for ep, _ in api.calls], ["/movie/1", "/movie/changes", "/movie/550"])
 
     def test_load_reuses_checkpoint_and_copies_each_chunk_once(self):
         cfg = load_ingestion_config()
