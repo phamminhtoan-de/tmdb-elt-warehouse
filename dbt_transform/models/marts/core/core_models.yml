@@ -29,7 +29,7 @@ models:
           - not_null
 
   - name: dim_movie
-    description: "Dimension phim (SCD Type 1, chỉ gồm các phim còn active sau khi lọc 404)."
+    description: "Dimension phim (SCD Type 1, giữ lịch sử sau 404, is_active xác định phim đang hoạt động)."
     columns:
       - name: movie_key
         data_tests:
