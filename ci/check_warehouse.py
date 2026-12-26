@@ -8,6 +8,8 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
 
+from ci.check_reload import check_reload
+
 
 def check_rows(actual, expected):
     if actual != expected:
@@ -54,6 +56,7 @@ if __name__ == "__main__":
         cursor.execute("create schema bronze")
         ddl = Path("src/sql/001_init_metadata_and_targets.sql").read_text()
         cursor.execute(ddl.format(metadata="metadata", bronze="bronze"))
+        check_reload(cursor)
         load(cursor, 1, False)
         verify(cursor, True, [20250101])
         load(cursor, 2, True)
