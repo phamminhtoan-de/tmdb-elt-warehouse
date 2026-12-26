@@ -74,22 +74,10 @@
                   and tl.target_layer = 'silver_int'
                   and tl.status = 'SUCCESS'
                   and tl.source_loaded_at is not distinct from s.loaded_at
-            )
-            {% if daily %}
-                union
-                select s.{{ id }}, s.snapshot_date
-                from {{ staging }} s
-                join {{ ref('int_' ~ entity ~ '_latest') }} a using ({{ id }})
-                where not exists (select 1 from {{ this }} t where t.{{ id }} = s.{{ id }})
-            {% endif %};
+            );
         delete from {{ this }} t using pg_temp.silver_changed_keys k
         where t.{{ id }} = k.{{ id }}
         {% if daily %}and t.snapshot_date = k.snapshot_date{% endif %};
-        {% if daily %}
-            delete from {{ this }} t where not exists (
-                select 1 from {{ ref('int_' ~ entity ~ '_latest') }} a where a.{{ id }} = t.{{ id }}
-            );
-        {% endif %}
     {% endif %}
 {% endmacro %}
 
