@@ -2,6 +2,7 @@
 
 > A movie, TV series, genre, and cast data warehouse built from The Movie Database (TMDB) API to analyze rating and revenue trends over time.
 
+[![CI](https://github.com/phamminhtoan-de/tmdb-elt-warehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/phamminhtoan-de/tmdb-elt-warehouse/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![Airflow](https://img.shields.io/badge/Apache_Airflow-3.4.1-017CEE.svg?style=flat&logo=apacheairflow&logoColor=white)](https://airflow.apache.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1.svg?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -26,7 +27,7 @@
 - [x] Safe stop-and-resume in `full` mode backed by PostgreSQL checkpoints, per-run limits (`max_batches_per_run`, `max_duration_minutes`), Airflow Variable `tmdb_extract_stop`, and `SIGINT`/`SIGTERM` signal handling.
 - [x] Idempotent loading via PostgreSQL `COPY` with manifest row-count reconciliation and automatic rollback on failure.
 - [x] Re-loading sealed batches from MinIO (`source=parquet`) using `pending_only`, `specific_runs`, `date_range`, or `all` scopes, plus `dry_run` support.
-- [x] Soft-delete handling for removed TMDB records (HTTP 404 → `is_deleted=true`), filtered out in the Silver layer.
+- [x] Soft-delete handling for removed TMDB records (HTTP 404 → `is_deleted=true`), excluded from current views while retaining earlier observations.
 - [x] Per-entity PostgreSQL advisory locks to prevent concurrent overlapping writes.
 - [x] 27 dbt models transforming data through Silver (staging, intermediate) and Gold (Star Schema + 7 OBT analytics marts) with automated data quality checks.
 - [x] Local CLI supporting `extract`, `load` (auto-scanning pending batches or targeting `--run-id`), and `all`.
@@ -104,6 +105,8 @@ This project does not expose its own REST API server; it consumes the following 
 
 ```text
 tmdb-elt-warehouse/
+├── .github/workflows/ci.yml
+├── ci/                                # Disposable PostgreSQL regression fixtures
 ├── dags/
 │   └── tmdb_elt_dag.py                # Main Airflow DAG: tmdb_elt_pipeline
 ├── dbt_transform/
@@ -161,6 +164,10 @@ tmdb-elt-warehouse/
 6. `load_bronze` reads the file list from `metadata.file_log` (auto-syncing from `_SUCCESS` if missing in the DB), loads rows into `bronze` via `COPY`, reconciles row counts, updates `metadata.file_log` (`LOADED`) and `metadata.transform_log` (`raw → bronze`), and sets `watermark_applied=true` in `metadata.batch_log`.
 7. If at least one new batch was loaded and `stop_after` permits, Airflow proceeds to execute each `silver_layer` model followed by `gold_layer` via `dbt build`.
 
+Airflow queues overlapping runs (`max_active_runs=1`). Daily deduplication and latest-state models read staging independently. To recover historical rows from retained Bronze batches, set `dbt_full_refresh=true` and `stop_after=gold` on a run that reaches the load tasks. This flag defaults to false and is independent of API `mode`. It allows a rebuild when selected batches were already loaded. Dry runs never rebuild.
+
+For a warehouse-only rebuild with no batches to load, run `dbt build --full-refresh --profiles-dir .` inside `dbt_transform/` with the database environment configured and packages installed. Run it once after upgrading, with Airflow paused. Missing Bronze history must be replayed first.
+
 ### 6.2. Full Backfill (`source=api`, `mode=full`)
 1. The pipeline downloads TMDB Daily ID Exports (`.json.gz`), filters out `adult=true` records, sorts by descending `popularity`, and freezes the list into `full_ids.json` plus `ids-*.json` pages.
 2. Detail records are fetched in batches and written as `part-*.parquet` files on MinIO.
@@ -183,7 +190,7 @@ tmdb-elt-warehouse/
 - **Manifest sealing (`_SUCCESS`):** `load` and `scan_minio` only accept MinIO prefixes containing a `_SUCCESS` manifest; partially written batches are ignored.
 - **Duplicate-load protection:** Any `bronze_<entity>` batch with `status = 'SUCCESS'` in `metadata.transform_log` (`target_layer = 'bronze'`) is skipped unless `replace=true` (Parquet source) or `force=true` (incremental API). When `replace=true`, downstream rows from that batch are marked `STALE`.
 - **Strict watermark advancement:** `watermark_applied = true` is set in `metadata.batch_log` only for API incremental runs without explicit `start_date`/`end_date` overrides (or Parquet runs with `update_watermark=yes` and an `end_date`/`synced_date`). `full` mode never advances the incremental watermark.
-- **Deleted & adult content handling:** HTTP 404 responses on detail calls set `is_deleted=true` (per `load.append.soft_delete_on_404: true`) so Silver filters them out of active tables. `full` mode skips all IDs flagged `adult=true`.
+- **Deleted & adult content handling:** HTTP 404 responses on detail calls set `is_deleted=true` (per `load.append.soft_delete_on_404: true`) so Silver filters them out of active tables. Daily facts retain prior dates. A deletion as the last event of a UTC day removes only that day’s observation. Movie and TV dimensions retain the last known attributes with `is_active=false`, and current reporting marts exclude inactive titles. After upgrading, run `dbt run --full-refresh` once in `dbt_transform` to restore previously pruned dates from retained Bronze data. `full` mode skips all IDs flagged `adult=true`.
 - **Daily deduplication:** Snapshot dates derive from UTC `extracted_at`; each movie/TV show has at most one record per day in `fct_*_daily_snapshot` (the latest snapshot for that UTC date).
 - **Default `full` limits:** Batch count and duration limits are unbounded by default. Docker Compose sets `stop_grace_period: 60s`.
 - **Batch replacement:** Uses `batch_id` and `loaded_at` to detect superseded versions. For movies and TV, dbt recomputes affected intermediate tables during batch replacement or initial tracker upgrade, and Gold prunes dropped snapshots. Append-only batches continue running incrementally.
@@ -285,7 +292,7 @@ erDiagram
     dim_person ||--o{ bridge_movie_cast : "person_key"
 ```
 
-- `dim_movie`, `dim_tv`, `dim_genre`, and `dim_person` use SCD Type 1 (retaining only active records after filtering HTTP 404s; `dim_person` includes `is_inferred_member` for cast members inferred from movies).
+- `dim_movie` and `dim_tv` retain the last known attributes and expose `is_active`. The current movie, TV and revenue marts filter inactive titles. Use daily facts joined to the dimensions for historical analysis. `dim_person` includes inferred cast members.
 - `dim_date` generates a continuous calendar from `1870-01-01` through 10 years beyond the current date.
 - `fct_movie_daily_snapshot` and `fct_tv_daily_snapshot` run incremental merge/upsert keyed on `(movie_key/tv_key, snapshot_date_key)`.
 
@@ -345,10 +352,10 @@ Run the full offline unit test suite (requires no PostgreSQL, MinIO, or Airflow 
 python -m unittest discover -s tests -v
 ```
 
-Run targeted test modules (`test_cli_and_plan`, `test_extract`, `test_logger`):
+Run targeted test modules (`test_cli_and_plan`, `test_extract`):
 
 ```powershell
-python -m unittest tests.test_cli_and_plan tests.test_extract tests.test_logger -v
+python -m unittest tests.test_cli_and_plan tests.test_extract -v
 ```
 
 Airflow invokes `dbt build` through `src.data_quality`. To test Silver and Gold standalone, persist results in PostgreSQL, and export failing rows to MinIO:
@@ -366,6 +373,10 @@ docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_qualit
 ```
 
 ---
+
+### Regression checks
+
+[CI](.github/workflows/ci.yml) runs the offline tests and six dbt builds in a disposable `tmdb_ci` database. Synthetic movie and TV batches cover publication, deletion and reactivation without API keys. CI compares incremental output to full refresh after deletion and restoration, repeats a load, and imports the DAG in Airflow 3.4.1.
 
 ## 9. Installation & Configuration
 
@@ -498,7 +509,6 @@ LIMIT 10;
 
 ### Future Improvements
 
-- **GitHub Actions CI/CD:** Automatically run `unittest`, DAG syntax checks, and dbt compilation/tests on pull requests.
 - **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
 - **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
 
