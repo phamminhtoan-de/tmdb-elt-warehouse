@@ -54,7 +54,7 @@ def _task_log_fields(ti):
 
 def dbt_model_task(model_name, *, stage, layer, indirect_selection="cautious"):
     @task(task_id=model_name, execution_timeout=DBT_TIMEOUT, max_active_tis_per_dag=1)
-    def run(ti=None):
+    def run(ti=None, params=None):
         from src.data_quality import ArchiveFailure, DataQualityFailure, run_dbt_command
         from src.logger import airflow_context
 
@@ -67,6 +67,8 @@ def dbt_model_task(model_name, *, stage, layer, indirect_selection="cautious"):
             "--indirect-selection", indirect_selection,
             "--select", model_name,
         ]
+        if params and params.get("dbt_full_refresh"):
+            flags.append("--full-refresh")
         try:
             with airflow_context(meta):
                 code = run_dbt_command(
@@ -148,20 +150,18 @@ def build_silver_layer():
         ) as silver_intermediate:
             intermediate = partial(dbt_model_task, stage="SILVER", layer="silver_int")
             int_movies_latest = intermediate("int_movies_latest")
-            int_movies_daily_dedup = intermediate("int_movies_daily_dedup")
+            intermediate("int_movies_daily_dedup")
             int_movie_cast_exploded = intermediate("int_movie_cast_exploded")
             int_movie_genres_exploded = intermediate("int_movie_genres_exploded")
             int_people_unified = intermediate("int_people_unified")
-            int_tv_latest = intermediate("int_tv_latest")
-            int_tv_daily_dedup = intermediate("int_tv_daily_dedup")
+            intermediate("int_tv_latest")
+            intermediate("int_tv_daily_dedup")
 
             int_movies_latest >> [
-                int_movies_daily_dedup,
                 int_movie_cast_exploded,
                 int_movie_genres_exploded,
             ]
             int_movie_cast_exploded >> int_people_unified
-            int_tv_latest >> int_tv_daily_dedup
 
         silver_staging >> silver_intermediate
     return silver_layer
@@ -208,7 +208,7 @@ def optional_date(description):
     schedule="0 0 * * *",
     start_date=pendulum.datetime(2026, 12, 1, tz="UTC"),
     catchup=False,
-    max_active_runs=2,
+    max_active_runs=1,
     on_success_callback=log_dag_end,
     on_failure_callback=log_dag_end,
     is_paused_upon_creation=True,
@@ -222,6 +222,10 @@ def optional_date(description):
         "source": Param("api", type="string", enum=["api", "parquet"]),
         "entities": Param(ENTITIES, type="array", minItems=1, uniqueItems=True,
                           items={"type": "string", "enum": ENTITIES}),
+        "dbt_full_refresh": Param(
+            False, type="boolean",
+            description="Tạo lại các model dbt từ Bronze, độc lập với mode tải API.",
+        ),
         "stop_after": Param("gold", type="string", enum=["extract", "bronze", "silver", "gold"]),
         "update_watermark": Param("auto", type="string", enum=["auto", "yes", "no"],
                                   description="Auto chỉ cập nhật API incremental không chỉ định ngày."),
@@ -250,8 +254,6 @@ def tmdb_elt_pipeline():
         with airflow_context(_task_log_fields(ti)):
             log_event(get_ingestion_logger("pipeline"), "STARTED", event="pipeline_started")
 
-        if dag_run.run_type != "scheduled" and ti.get_dr_count(dag_id=ti.dag_id, states=["running"]) > 1:
-            raise AirflowFailException("Đã có một phiên đang chạy. Hãy chờ trước khi trigger thủ công.")
         when = (dag_run.logical_date or dag_run.run_after).astimezone(pendulum.UTC)
         stamp = when.strftime("%Y%m%d" if dag_run.run_type == "scheduled" else "%Y%m%dT%H%M%S%fZ")
         plan = build_plan(dict(params), ENTITIES, stamp, when.date().isoformat())
@@ -375,13 +377,14 @@ def tmdb_elt_pipeline():
         }
 
     @task.short_circuit(trigger_rule="none_failed_min_one_success")
-    def run_silver(plan, loaded, log_fields):
+    def run_silver(plan, loaded, log_fields, params=None):
         from src.logger import airflow_context, get_ingestion_logger, log_event
 
         tables = [table for table in loaded if table]
         completed = sum(table["loaded"] for table in tables)
         silver_requested = plan["stop_after"] in ("silver", "gold")
-        proceed = silver_requested and completed > 0
+        refresh = bool(params and params.get("dbt_full_refresh"))
+        proceed = silver_requested and not plan.get("dry_run") and (completed > 0 or refresh)
         with airflow_context(log_fields, plan):
             if tables:
                 elapsed = max(t["finish"] for t in tables) - min(t["start"] for t in tables)
@@ -393,6 +396,8 @@ def tmdb_elt_pipeline():
                           next="silver_layer", stop_after=plan["stop_after"])
             else:
                 reason = "no_batches_loaded" if silver_requested else "stop_after_bronze"
+                if plan.get("dry_run"):
+                    reason = "dry_run"
                 log_event(get_ingestion_logger("pipeline"), "SKIPPED", event="layer_transition",
                           next="silver_layer", stop_after=plan["stop_after"], reason=reason)
         return proceed
@@ -443,4 +448,4 @@ def tmdb_elt_pipeline():
     run_silver(plan, loaded, TASK_LOG_FIELDS) >> silver_layer >> run_gold(plan, TASK_LOG_FIELDS) >> gold_layer
 
 
-tmdb_elt_pipeline()
+pipeline_dag = tmdb_elt_pipeline()
