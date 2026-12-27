@@ -31,7 +31,7 @@ class TestExtract(unittest.TestCase):
         self.assertEqual(validate_required_entities(cfg), ["movie_genres", "movies", "tv", "people"])
         self.assertEqual(REQUIRED_ENTITIES, ("movie_genres", "movies", "tv", "people"))
         self.assertEqual(cfg["extract"]["storage"]["bucket"], "tmdb-raw")
-        self.assertEqual(cfg["extract"]["full"]["max_batches_per_run"], 300)
+        self.assertEqual(cfg["extract"]["full"]["max_batches_per_run"], 500)
         self.assertIsNone(cfg["extract"]["full"]["max_duration_minutes"])
         unlimited = deepcopy(cfg["extract"])
         unlimited["full"]["max_batches_per_run"] = None
@@ -156,7 +156,7 @@ class TestExtract(unittest.TestCase):
         table, _ = load_validated_parquet_table(raw_bytes)
         self.assertEqual(table.schema, PARQUET_SCHEMA)
 
-    def test_full_refreshes_next_day_only_after_finishing_the_previous_export(self):
+    def test_full_resumes_across_days_then_switches_to_changes(self):
         cfg = load_ingestion_config()
         cfg["extract"]["full"]["max_batches_per_run"] = 1
         cfg["extract"]["checkpoint"]["detail_batch_size"] = 1
@@ -170,20 +170,27 @@ class TestExtract(unittest.TestCase):
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 1)
             self.assertEqual(run("resume", "2026-12-09")["processed_in_run"], 0)
             export.assert_called_once()
-            self.assertEqual(run("next", "2026-12-10")["processed_in_run"], 1)
-            self.assertEqual(run("again", "2026-12-10")["processed_in_run"], 0)
-            self.assertEqual(export.call_count, 2)
-            self.assertEqual([ep for ep, _ in api.calls], ["/movie/1", "/movie/2", "/movie/3"])
+            result = run("next", "2026-12-10")
+            self.assertEqual(result["effective_mode"], "incremental")
+            self.assertEqual(result["window_start_date"], date(2026, 12, 8))
+            self.assertEqual(result["window_end_date"], date(2026, 12, 10))
+            self.assertEqual(result["load_ids"], ["first", "resume", "next"])
+            export.assert_called_once()
+            self.assertEqual([ep for ep, _ in api.calls],
+                             ["/movie/1", "/movie/2", "/movie/changes", "/movie/550"])
 
-    def test_full_fallback_to_yesterday_does_not_repeat_on_same_day(self):
+    def test_full_fallback_reuses_yesterdays_export_and_fetches_changes(self):
         cfg = load_ingestion_config()
         storage, store, api = FakeMinioStorage(), InMemoryStateStore(), FakeApiClient()
         unavailable = requests.HTTPError(response=MagicMock(status_code=404))
         with patch("src.extract.extract_tmdb.fetch_export_rows", side_effect=[unavailable, [(1, 5)]]) as export:
             for run_id in ("a", "b"):
-                extract_entity("movies", run_id, "2026-12-08", cfg, api, store, None, "full", storage)
+                result = extract_entity("movies", run_id, "2026-12-08", cfg, api, store, None, "full", storage)
         self.assertEqual(export.call_count, 2)
-        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(result["effective_mode"], "incremental")
+        self.assertEqual(result["window_start_date"], date(2026, 12, 7))
+        self.assertEqual(result["window_end_date"], date(2026, 12, 8))
+        self.assertEqual([ep for ep, _ in api.calls], ["/movie/1", "/movie/changes", "/movie/550"])
 
     def test_load_reuses_checkpoint_and_copies_each_chunk_once(self):
         cfg = load_ingestion_config()
