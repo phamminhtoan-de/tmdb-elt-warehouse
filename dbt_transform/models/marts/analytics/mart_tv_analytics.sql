@@ -37,3 +37,4 @@ inner join {{ ref('dim_tv') }} t
     on f.tv_key = t.tv_key
 left join {{ ref('dim_date') }} d
     on f.first_air_date_key = d.date_key
+where t.is_active
