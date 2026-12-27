@@ -1,0 +1,1626 @@
+createOrReplace
+
+	expression pPgServer = "localhost:5432" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+
+		annotation PBI_NavigationStepName = Navigation
+
+		annotation PBI_ResultType = Text
+
+	expression pPgDatabase = "tmdb_warehouse" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+
+		annotation PBI_NavigationStepName = Navigation
+
+		annotation PBI_ResultType = Text
+
+	table dim_movie
+
+		column movie_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: movie_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column movie_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: movie_id
+
+			annotation SummarizationSetBy = User
+
+		column title
+			dataType: string
+			summarizeBy: none
+			sourceColumn: title
+
+			annotation SummarizationSetBy = Automatic
+
+		column original_title
+			dataType: string
+			summarizeBy: none
+			sourceColumn: original_title
+
+			annotation SummarizationSetBy = Automatic
+
+		column original_language
+			dataType: string
+			summarizeBy: none
+			sourceColumn: original_language
+
+			annotation SummarizationSetBy = Automatic
+
+		column status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: status
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_adult
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_adult
+
+			annotation SummarizationSetBy = Automatic
+
+		column release_date
+			dataType: dateTime
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: release_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column updated_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: updated_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_active
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_active
+
+			annotation SummarizationSetBy = Automatic
+
+		partition dim_movie = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT movie_key, movie_id, title, original_title, " & "COALESCE(NULLIF(UPPER(TRIM(original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(status), ''), 'Unknown') AS status, " & "is_adult, release_date, updated_at, is_active " & "FROM gold_core.dim_movie",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"movie_id", Int64.Type}, {"title", type text}, {"original_title", type text}, {"original_language", type text}, {"status", type text}, {"is_adult", type logical}, {"release_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table dim_tv
+
+		column tv_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: tv_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column tv_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: tv_id
+
+			annotation SummarizationSetBy = User
+
+		column name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: name
+
+			annotation SummarizationSetBy = Automatic
+
+		column original_language
+			dataType: string
+			summarizeBy: none
+			sourceColumn: original_language
+
+			annotation SummarizationSetBy = Automatic
+
+		column status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: status
+
+			annotation SummarizationSetBy = Automatic
+
+		column tv_type
+			dataType: string
+			summarizeBy: none
+			sourceColumn: tv_type
+
+			annotation SummarizationSetBy = Automatic
+
+		column in_production
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: in_production
+
+			annotation SummarizationSetBy = Automatic
+
+		column first_air_date
+			dataType: dateTime
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: first_air_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column updated_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: updated_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_active
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_active
+
+			annotation SummarizationSetBy = Automatic
+
+		partition dim_tv = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT tv_key, tv_id, name, " & "COALESCE(NULLIF(UPPER(TRIM(original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(status), ''), 'Unknown') AS status, " & "COALESCE(NULLIF(TRIM(tv_type), ''), 'Unknown') AS tv_type, " & "in_production, first_air_date, updated_at, is_active " & "FROM gold_core.dim_tv",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"tv_key", type text}, {"tv_id", Int64.Type}, {"name", type text}, {"original_language", type text}, {"status", type text}, {"tv_type", type text}, {"in_production", type logical}, {"first_air_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table dim_genre
+
+		column genre_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: genre_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column genre_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: genre_id
+
+			annotation SummarizationSetBy = User
+
+		column genre_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: genre_name
+
+			annotation SummarizationSetBy = Automatic
+
+		partition dim_genre = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT genre_key, genre_id, genre_name FROM gold_core.dim_genre",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"genre_key", type text}, {"genre_id", Int64.Type}, {"genre_name", type text}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table dim_person
+
+		column person_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: person_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column person_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: person_id
+
+			annotation SummarizationSetBy = User
+
+		column name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: name
+
+			annotation SummarizationSetBy = Automatic
+
+		column gender
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: gender
+
+			annotation SummarizationSetBy = User
+
+		column gender_label
+			dataType: string
+			summarizeBy: none
+			sourceColumn: gender_label
+
+			annotation SummarizationSetBy = Automatic
+
+		column known_for_department
+			dataType: string
+			summarizeBy: none
+			sourceColumn: known_for_department
+
+			annotation SummarizationSetBy = Automatic
+
+		column birthday
+			dataType: dateTime
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: birthday
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column place_of_birth
+			dataType: string
+			summarizeBy: none
+			sourceColumn: place_of_birth
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_inferred_member
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_inferred_member
+
+			annotation SummarizationSetBy = Automatic
+
+		column profile_status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: profile_status
+
+			annotation SummarizationSetBy = Automatic
+
+		column updated_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: updated_at
+
+			annotation SummarizationSetBy = Automatic
+
+		partition dim_person = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT person_key, person_id, " & "COALESCE(NULLIF(TRIM(name), ''), 'Unknown') AS name, gender, " & "CASE gender WHEN 1 THEN 'Female' WHEN 2 THEN 'Male' WHEN 3 THEN 'Non-Binary' ELSE 'Not Specified' END AS gender_label, " & "COALESCE(NULLIF(TRIM(known_for_department), ''), 'Unknown') AS known_for_department, " & "birthday, place_of_birth, is_inferred_member, " & "CASE WHEN is_inferred_member THEN 'Inferred Member' ELSE 'Full Profile' END AS profile_status, " & "updated_at FROM gold_core.dim_person",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"person_key", type text}, {"person_id", Int64.Type}, {"name", type text}, {"gender", Int64.Type}, {"gender_label", type text}, {"known_for_department", type text}, {"birthday", type date}, {"place_of_birth", type text}, {"is_inferred_member", type logical}, {"profile_status", type text}, {"updated_at", type datetimezone}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table dim_release_date
+		dataCategory: Time
+
+		column date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: date_key
+
+			annotation SummarizationSetBy = User
+
+		column full_date
+			dataType: dateTime
+			isKey
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: full_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column year
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: year
+
+			annotation SummarizationSetBy = User
+
+		column quarter
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: quarter
+
+			annotation SummarizationSetBy = User
+
+		column quarter_label
+			dataType: string
+			summarizeBy: none
+			sourceColumn: quarter_label
+			sortByColumn: quarter
+
+			annotation SummarizationSetBy = Automatic
+
+		column month
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: month
+
+			annotation SummarizationSetBy = User
+
+		column month_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: month_name
+			sortByColumn: month
+
+			annotation SummarizationSetBy = Automatic
+
+		column month_short
+			dataType: string
+			summarizeBy: none
+			sourceColumn: month_short
+			sortByColumn: month
+
+			annotation SummarizationSetBy = Automatic
+
+		column day_of_week
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: day_of_week
+
+			annotation SummarizationSetBy = User
+
+		column decade
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: decade
+
+			annotation SummarizationSetBy = User
+
+		column decade_label
+			dataType: string
+			summarizeBy: none
+			sourceColumn: decade_label
+			sortByColumn: decade
+
+			annotation SummarizationSetBy = Automatic
+
+		partition dim_release_date = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT date_key, full_date, year, quarter, " & "'Q' || quarter::text AS quarter_label, month, month_name, " & "LEFT(month_name, 3) AS month_short, day_of_week, decade, " & "decade::text || 's' AS decade_label " & "FROM gold_core.dim_date ORDER BY date_key",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"date_key", Int64.Type}, {"full_date", type date}, {"year", Int64.Type}, {"quarter", Int64.Type}, {"quarter_label", type text}, {"month", Int64.Type}, {"month_name", type text}, {"month_short", type text}, {"day_of_week", Int64.Type}, {"decade", Int64.Type}, {"decade_label", type text}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table dim_snapshot_date
+		dataCategory: Time
+
+		column date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: date_key
+
+			annotation SummarizationSetBy = User
+
+		column full_date
+			dataType: dateTime
+			isKey
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: full_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column year
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: year
+
+			annotation SummarizationSetBy = User
+
+		column quarter
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: quarter
+
+			annotation SummarizationSetBy = User
+
+		column quarter_label
+			dataType: string
+			summarizeBy: none
+			sourceColumn: quarter_label
+			sortByColumn: quarter
+
+			annotation SummarizationSetBy = Automatic
+
+		column month
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: month
+
+			annotation SummarizationSetBy = User
+
+		column month_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: month_name
+			sortByColumn: month
+
+			annotation SummarizationSetBy = Automatic
+
+		column month_short
+			dataType: string
+			summarizeBy: none
+			sourceColumn: month_short
+			sortByColumn: month
+
+			annotation SummarizationSetBy = Automatic
+
+		column day_of_week
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: day_of_week
+
+			annotation SummarizationSetBy = User
+
+		column decade
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: decade
+
+			annotation SummarizationSetBy = User
+
+		partition dim_snapshot_date = m
+			mode: import
+			source =
+					let
+						Sql = "WITH bounds AS (SELECT MIN(snapshot_date_key) AS min_key, MAX(snapshot_date_key) AS max_key FROM (SELECT snapshot_date_key FROM gold_core.fct_movie_daily_snapshot UNION ALL SELECT snapshot_date_key FROM gold_core.fct_tv_daily_snapshot) s) " & "SELECT d.date_key, d.full_date, d.year, d.quarter, " & "'Q' || d.quarter::text AS quarter_label, d.month, d.month_name, " & "LEFT(d.month_name, 3) AS month_short, d.day_of_week, d.decade " & "FROM gold_core.dim_date d CROSS JOIN bounds b " & "WHERE b.min_key IS NOT NULL AND d.date_key BETWEEN b.min_key AND b.max_key " & "ORDER BY d.date_key",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"date_key", Int64.Type}, {"full_date", type date}, {"year", Int64.Type}, {"quarter", Int64.Type}, {"quarter_label", type text}, {"month", Int64.Type}, {"month_name", type text}, {"month_short", type text}, {"day_of_week", Int64.Type}, {"decade", Int64.Type}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table fct_movie_daily_snapshot
+
+		column movie_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: movie_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column snapshot_date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: snapshot_date_key
+
+			annotation SummarizationSetBy = User
+
+		column release_date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: release_date_key
+
+			annotation SummarizationSetBy = User
+
+		column popularity
+			dataType: double
+			formatString: #,0.00
+			summarizeBy: average
+			sourceColumn: popularity
+
+			annotation SummarizationSetBy = User
+
+		column vote_average
+			dataType: double
+			formatString: 0.00
+			summarizeBy: average
+			sourceColumn: vote_average
+
+			annotation SummarizationSetBy = User
+
+		column vote_count
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: vote_count
+
+			annotation SummarizationSetBy = User
+
+		column budget
+			dataType: double
+			formatString: \$#,0;(\$#,0);\$0
+			summarizeBy: sum
+			sourceColumn: budget
+
+			annotation SummarizationSetBy = User
+
+		column revenue
+			dataType: double
+			formatString: \$#,0;(\$#,0);\$0
+			summarizeBy: sum
+			sourceColumn: revenue
+
+			annotation SummarizationSetBy = User
+
+		column runtime_minutes
+			dataType: int64
+			formatString: #,0
+			summarizeBy: average
+			sourceColumn: runtime_minutes
+
+			annotation SummarizationSetBy = User
+
+		column snapshot_loaded_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: snapshot_loaded_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_latest_snapshot
+			dataType: boolean
+			isHidden
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_latest_snapshot
+
+			annotation SummarizationSetBy = Automatic
+
+		column has_complete_financials
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: has_complete_financials
+
+			annotation SummarizationSetBy = Automatic
+
+		column budget_tier
+			dataType: string
+			summarizeBy: none
+			sourceColumn: budget_tier
+			sortByColumn: budget_tier_sort
+
+			annotation SummarizationSetBy = Automatic
+
+		column budget_tier_sort
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: budget_tier_sort
+
+			annotation SummarizationSetBy = User
+
+		column runtime_bucket
+			dataType: string
+			summarizeBy: none
+			sourceColumn: runtime_bucket
+			sortByColumn: runtime_bucket_sort
+
+			annotation SummarizationSetBy = Automatic
+
+		column runtime_bucket_sort
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: runtime_bucket_sort
+
+			annotation SummarizationSetBy = User
+
+		partition fct_movie_daily_snapshot = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT movie_key, snapshot_date_key, release_date_key, " & "popularity::double precision AS popularity, " & "vote_average::double precision AS vote_average, " & "vote_count, budget, revenue, runtime_minutes, snapshot_loaded_at, " & "(ROW_NUMBER() OVER (PARTITION BY movie_key ORDER BY snapshot_date_key DESC, snapshot_loaded_at DESC) = 1) AS is_latest_snapshot, " & "(budget IS NOT NULL AND revenue IS NOT NULL) AS has_complete_financials, " & "CASE WHEN budget IS NULL THEN 'Unknown' WHEN budget < 1000000 THEN '< $1M' WHEN budget < 15000000 THEN '$1M - $15M' WHEN budget < 50000000 THEN '$15M - $50M' WHEN budget < 150000000 THEN '$50M - $150M' ELSE '$150M+' END AS budget_tier, " & "CASE WHEN budget IS NULL THEN 99 WHEN budget < 1000000 THEN 1 WHEN budget < 15000000 THEN 2 WHEN budget < 50000000 THEN 3 WHEN budget < 150000000 THEN 4 ELSE 5 END AS budget_tier_sort, " & "CASE WHEN runtime_minutes IS NULL THEN 'Unknown' WHEN runtime_minutes < 90 THEN 'Short (< 90m)' WHEN runtime_minutes <= 120 THEN 'Standard (90-120m)' WHEN runtime_minutes <= 150 THEN 'Long (120-150m)' ELSE 'Epic (> 150m)' END AS runtime_bucket, " & "CASE WHEN runtime_minutes IS NULL THEN 99 WHEN runtime_minutes < 90 THEN 1 WHEN runtime_minutes <= 120 THEN 2 WHEN runtime_minutes <= 150 THEN 3 ELSE 4 END AS runtime_bucket_sort " & "FROM gold_core.fct_movie_daily_snapshot",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"snapshot_date_key", Int64.Type}, {"release_date_key", Int64.Type}, {"popularity", type number}, {"vote_average", type number}, {"vote_count", Int64.Type}, {"budget", type number}, {"revenue", type number}, {"runtime_minutes", Int64.Type}, {"snapshot_loaded_at", type datetimezone}, {"is_latest_snapshot", type logical}, {"has_complete_financials", type logical}, {"budget_tier", type text}, {"budget_tier_sort", Int64.Type}, {"runtime_bucket", type text}, {"runtime_bucket_sort", Int64.Type}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table fct_tv_daily_snapshot
+
+		column tv_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: tv_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column snapshot_date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: snapshot_date_key
+
+			annotation SummarizationSetBy = User
+
+		column first_air_date_key
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: first_air_date_key
+
+			annotation SummarizationSetBy = User
+
+		column number_of_seasons
+			dataType: int64
+			formatString: #,0
+			summarizeBy: average
+			sourceColumn: number_of_seasons
+
+			annotation SummarizationSetBy = User
+
+		column number_of_episodes
+			dataType: int64
+			formatString: #,0
+			summarizeBy: average
+			sourceColumn: number_of_episodes
+
+			annotation SummarizationSetBy = User
+
+		column avg_episodes_per_season
+			dataType: double
+			formatString: 0.0
+			summarizeBy: average
+			sourceColumn: avg_episodes_per_season
+
+			annotation SummarizationSetBy = User
+
+		column popularity
+			dataType: double
+			formatString: #,0.00
+			summarizeBy: average
+			sourceColumn: popularity
+
+			annotation SummarizationSetBy = User
+
+		column vote_average
+			dataType: double
+			formatString: 0.00
+			summarizeBy: average
+			sourceColumn: vote_average
+
+			annotation SummarizationSetBy = User
+
+		column vote_count
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: vote_count
+
+			annotation SummarizationSetBy = User
+
+		column snapshot_loaded_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: snapshot_loaded_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_latest_snapshot
+			dataType: boolean
+			isHidden
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_latest_snapshot
+
+			annotation SummarizationSetBy = Automatic
+
+		column season_bucket
+			dataType: string
+			summarizeBy: none
+			sourceColumn: season_bucket
+			sortByColumn: season_bucket_sort
+
+			annotation SummarizationSetBy = Automatic
+
+		column season_bucket_sort
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: season_bucket_sort
+
+			annotation SummarizationSetBy = User
+
+		partition fct_tv_daily_snapshot = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT tv_key, snapshot_date_key, first_air_date_key, " & "number_of_seasons, number_of_episodes, " & "(number_of_episodes::numeric / NULLIF(number_of_seasons, 0))::double precision AS avg_episodes_per_season, " & "popularity::double precision AS popularity, " & "vote_average::double precision AS vote_average, " & "vote_count, snapshot_loaded_at, " & "(ROW_NUMBER() OVER (PARTITION BY tv_key ORDER BY snapshot_date_key DESC, snapshot_loaded_at DESC) = 1) AS is_latest_snapshot, " & "CASE WHEN number_of_seasons IS NULL OR number_of_seasons <= 0 THEN 'Unknown' WHEN number_of_seasons = 1 THEN 'Limited (1 Season)' WHEN number_of_seasons <= 3 THEN 'Short Run (2-3 Seasons)' WHEN number_of_seasons <= 6 THEN 'Established (4-6 Seasons)' ELSE 'Long-Running (7+ Seasons)' END AS season_bucket, " & "CASE WHEN number_of_seasons IS NULL OR number_of_seasons <= 0 THEN 99 WHEN number_of_seasons = 1 THEN 1 WHEN number_of_seasons <= 3 THEN 2 WHEN number_of_seasons <= 6 THEN 3 ELSE 4 END AS season_bucket_sort " & "FROM gold_core.fct_tv_daily_snapshot",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"tv_key", type text}, {"snapshot_date_key", Int64.Type}, {"first_air_date_key", Int64.Type}, {"number_of_seasons", Int64.Type}, {"number_of_episodes", Int64.Type}, {"avg_episodes_per_season", type number}, {"popularity", type number}, {"vote_average", type number}, {"vote_count", Int64.Type}, {"snapshot_loaded_at", type datetimezone}, {"is_latest_snapshot", type logical}, {"season_bucket", type text}, {"season_bucket_sort", Int64.Type}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table bridge_movie_genre
+
+		column movie_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: movie_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column genre_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: genre_key
+
+			annotation SummarizationSetBy = Automatic
+
+		partition bridge_movie_genre = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT movie_key, genre_key FROM gold_core.bridge_movie_genre",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"genre_key", type text}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table bridge_movie_cast
+
+		column movie_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: movie_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column person_key
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: person_key
+
+			annotation SummarizationSetBy = Automatic
+
+		column cast_order
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: cast_order
+
+			annotation SummarizationSetBy = User
+
+		column characters
+			dataType: string
+			summarizeBy: none
+			sourceColumn: characters
+
+			annotation SummarizationSetBy = Automatic
+
+		column role_count
+			dataType: int64
+			formatString: 0
+			summarizeBy: sum
+			sourceColumn: role_count
+
+			annotation SummarizationSetBy = User
+
+		column cast_billing_tier
+			dataType: string
+			summarizeBy: none
+			sourceColumn: cast_billing_tier
+			sortByColumn: cast_billing_tier_sort
+
+			annotation SummarizationSetBy = Automatic
+
+		column cast_billing_tier_sort
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: cast_billing_tier_sort
+
+			annotation SummarizationSetBy = User
+
+		column is_top5_cast
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_top5_cast
+
+			annotation SummarizationSetBy = Automatic
+
+		partition bridge_movie_cast = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT movie_key, person_key, cast_order, characters, role_count, " & "CASE WHEN cast_order IS NULL THEN 'Unknown' WHEN cast_order = 0 THEN 'Lead (Order 0)' WHEN cast_order <= 4 THEN 'Principal (1-4)' WHEN cast_order <= 14 THEN 'Supporting (5-14)' ELSE 'Ensemble / Minor (15+)' END AS cast_billing_tier, " & "CASE WHEN cast_order IS NULL THEN 99 WHEN cast_order = 0 THEN 1 WHEN cast_order <= 4 THEN 2 WHEN cast_order <= 14 THEN 3 ELSE 4 END AS cast_billing_tier_sort, " & "(cast_order IS NOT NULL AND cast_order <= 4) AS is_top5_cast " & "FROM gold_core.bridge_movie_cast",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"person_key", type text}, {"cast_order", Int64.Type}, {"characters", type text}, {"role_count", Int64.Type}, {"cast_billing_tier", type text}, {"cast_billing_tier_sort", Int64.Type}, {"is_top5_cast", type logical}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table metadata_batch_log
+
+		column batch_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: batch_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column run_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: run_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column source_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: source_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column entity_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: entity_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column source_type
+			dataType: string
+			summarizeBy: none
+			sourceColumn: source_type
+
+			annotation SummarizationSetBy = Automatic
+
+		column extract_mode
+			dataType: string
+			summarizeBy: none
+			sourceColumn: extract_mode
+
+			annotation SummarizationSetBy = Automatic
+
+		column watermark_start
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: watermark_start
+
+			annotation SummarizationSetBy = Automatic
+
+		column watermark_end
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: watermark_end
+
+			annotation SummarizationSetBy = Automatic
+
+		column watermark_applied
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: watermark_applied
+
+			annotation SummarizationSetBy = Automatic
+
+		column status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: status
+
+			annotation SummarizationSetBy = Automatic
+
+		column total_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: total_records
+
+			annotation SummarizationSetBy = User
+
+		column total_files
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: total_files
+
+			annotation SummarizationSetBy = User
+
+		column total_bytes
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: total_bytes
+
+			annotation SummarizationSetBy = User
+
+		column retry_count
+			dataType: int64
+			formatString: 0
+			summarizeBy: sum
+			sourceColumn: retry_count
+
+			annotation SummarizationSetBy = User
+
+		column started_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: started_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column finished_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: finished_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column started_date
+			dataType: dateTime
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: started_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column duration_seconds
+			dataType: double
+			formatString: 0.0
+			summarizeBy: average
+			sourceColumn: duration_seconds
+
+			annotation SummarizationSetBy = User
+
+		column error_message
+			dataType: string
+			summarizeBy: none
+			sourceColumn: error_message
+
+			annotation SummarizationSetBy = Automatic
+
+		partition metadata_batch_log = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT batch_id, run_id, source_name, entity_name, source_type, extract_mode, " & "watermark_start, watermark_end, watermark_applied, status, total_records, total_files, " & "total_bytes, retry_count, started_at, finished_at, " & "(started_at AT TIME ZONE 'UTC')::date AS started_date, " & "EXTRACT(EPOCH FROM (finished_at - started_at))::double precision AS duration_seconds, " & "error_message FROM metadata.batch_log",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"batch_id", type text}, {"run_id", type text}, {"source_name", type text}, {"entity_name", type text}, {"source_type", type text}, {"extract_mode", type text}, {"watermark_start", type datetimezone}, {"watermark_end", type datetimezone}, {"watermark_applied", type logical}, {"status", type text}, {"total_records", Int64.Type}, {"total_files", Int64.Type}, {"total_bytes", Int64.Type}, {"retry_count", Int64.Type}, {"started_at", type datetimezone}, {"finished_at", type datetimezone}, {"started_date", type date}, {"duration_seconds", type number}, {"error_message", type text}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table metadata_transform_log
+
+		column transform_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: transform_id
+
+			annotation SummarizationSetBy = User
+
+		column batch_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: batch_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column model_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: model_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column source_layer
+			dataType: string
+			summarizeBy: none
+			sourceColumn: source_layer
+
+			annotation SummarizationSetBy = Automatic
+
+		column target_layer
+			dataType: string
+			summarizeBy: none
+			sourceColumn: target_layer
+
+			annotation SummarizationSetBy = Automatic
+
+		column source_loaded_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: source_loaded_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column last_invocation_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: last_invocation_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column input_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: input_records
+
+			annotation SummarizationSetBy = User
+
+		column output_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: output_records
+
+			annotation SummarizationSetBy = User
+
+		column inserted_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: inserted_records
+
+			annotation SummarizationSetBy = User
+
+		column updated_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: updated_records
+
+			annotation SummarizationSetBy = User
+
+		column rejected_records
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: rejected_records
+
+			annotation SummarizationSetBy = User
+
+		column status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: status
+
+			annotation SummarizationSetBy = Automatic
+
+		column started_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: started_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column finished_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: finished_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column error_message
+			dataType: string
+			summarizeBy: none
+			sourceColumn: error_message
+
+			annotation SummarizationSetBy = Automatic
+
+		partition metadata_transform_log = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT transform_id, batch_id, model_name, source_layer, target_layer, " & "source_loaded_at, last_invocation_id::text AS last_invocation_id, " & "input_records, output_records, inserted_records, updated_records, rejected_records, " & "status, started_at, finished_at, error_message FROM metadata.transform_log",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"transform_id", Int64.Type}, {"batch_id", type text}, {"model_name", type text}, {"source_layer", type text}, {"target_layer", type text}, {"source_loaded_at", type datetimezone}, {"last_invocation_id", type text}, {"input_records", Int64.Type}, {"output_records", Int64.Type}, {"inserted_records", Int64.Type}, {"updated_records", Int64.Type}, {"rejected_records", Int64.Type}, {"status", type text}, {"started_at", type datetimezone}, {"finished_at", type datetimezone}, {"error_message", type text}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table metadata_data_quality_results
+
+		column result_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: result_id
+
+			annotation SummarizationSetBy = User
+
+		column invocation_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: invocation_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column airflow_run_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: airflow_run_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column test_unique_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: test_unique_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column model_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: model_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column target_layer
+			dataType: string
+			summarizeBy: none
+			sourceColumn: target_layer
+
+			annotation SummarizationSetBy = Automatic
+
+		column rule_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: rule_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column rule_version
+			dataType: string
+			summarizeBy: none
+			sourceColumn: rule_version
+
+			annotation SummarizationSetBy = Automatic
+
+		column test_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: test_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column test_type
+			dataType: string
+			summarizeBy: none
+			sourceColumn: test_type
+
+			annotation SummarizationSetBy = Automatic
+
+		column dimension
+			dataType: string
+			summarizeBy: none
+			sourceColumn: dimension
+
+			annotation SummarizationSetBy = Automatic
+
+		column severity
+			dataType: string
+			summarizeBy: none
+			sourceColumn: severity
+
+			annotation SummarizationSetBy = Automatic
+
+		column status
+			dataType: string
+			summarizeBy: none
+			sourceColumn: status
+
+			annotation SummarizationSetBy = Automatic
+
+		column evaluated_rows
+			dataType: int64
+			formatString: #,0
+			summarizeBy: sum
+			sourceColumn: evaluated_rows
+
+			annotation SummarizationSetBy = User
+
+		column failure_count
+			dataType: int64
+			formatString: #,0
+			summarizeBy: none
+			sourceColumn: failure_count
+
+			annotation SummarizationSetBy = User
+
+		column metric_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: metric_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column actual_value
+			dataType: double
+			summarizeBy: none
+			sourceColumn: actual_value
+
+			annotation SummarizationSetBy = User
+
+		column comparison_operator
+			dataType: string
+			summarizeBy: none
+			sourceColumn: comparison_operator
+
+			annotation SummarizationSetBy = Automatic
+
+		column threshold_value
+			dataType: double
+			summarizeBy: none
+			sourceColumn: threshold_value
+
+			annotation SummarizationSetBy = User
+
+		column metric_unit
+			dataType: string
+			summarizeBy: none
+			sourceColumn: metric_unit
+
+			annotation SummarizationSetBy = Automatic
+
+		column execution_time_s
+			dataType: double
+			formatString: 0.00
+			summarizeBy: average
+			sourceColumn: execution_time_s
+
+			annotation SummarizationSetBy = User
+
+		column failure_path
+			dataType: string
+			summarizeBy: none
+			sourceColumn: failure_path
+
+			annotation SummarizationSetBy = Automatic
+
+		column error_message
+			dataType: string
+			summarizeBy: none
+			sourceColumn: error_message
+
+			annotation SummarizationSetBy = Automatic
+
+		column executed_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: executed_at
+
+			annotation SummarizationSetBy = Automatic
+
+		column executed_date
+			dataType: dateTime
+			formatString: yyyy-mm-dd
+			summarizeBy: none
+			sourceColumn: executed_date
+
+			annotation SummarizationSetBy = Automatic
+
+			annotation UnderlyingDateTimeDataType = Date
+
+		column is_latest_invocation
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_latest_invocation
+
+			annotation SummarizationSetBy = Automatic
+
+		column is_latest_rule_eval
+			dataType: boolean
+			formatString: """TRUE"";""TRUE"";""FALSE"""
+			summarizeBy: none
+			sourceColumn: is_latest_rule_eval
+
+			annotation SummarizationSetBy = Automatic
+
+		partition metadata_data_quality_results = m
+			mode: import
+			source =
+					let
+						Sql = "WITH latest_inv AS (SELECT invocation_id FROM metadata.data_quality_results ORDER BY executed_at DESC, result_id DESC LIMIT 1) " & "SELECT r.result_id, r.invocation_id::text AS invocation_id, r.airflow_run_id, r.test_unique_id, " & "r.model_name, r.target_layer, r.rule_id, r.rule_version, r.test_name, r.test_type, " & "COALESCE(NULLIF(TRIM(r.dimension), ''), 'Unspecified') AS dimension, " & "r.severity, r.status, r.evaluated_rows, r.failure_count, r.metric_name, " & "r.actual_value::double precision AS actual_value, r.comparison_operator, " & "r.threshold_value::double precision AS threshold_value, r.metric_unit, r.execution_time_s, " & "r.failure_path, r.error_message, r.executed_at, " & "(r.executed_at AT TIME ZONE 'UTC')::date AS executed_date, " & "(r.invocation_id = (SELECT invocation_id FROM latest_inv)) AS is_latest_invocation, " & "(ROW_NUMBER() OVER (PARTITION BY r.model_name, r.rule_id ORDER BY r.executed_at DESC, r.result_id DESC) = 1) AS is_latest_rule_eval " & "FROM metadata.data_quality_results r",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"result_id", Int64.Type}, {"invocation_id", type text}, {"airflow_run_id", type text}, {"test_unique_id", type text}, {"model_name", type text}, {"target_layer", type text}, {"rule_id", type text}, {"rule_version", type text}, {"test_name", type text}, {"test_type", type text}, {"dimension", type text}, {"severity", type text}, {"status", type text}, {"evaluated_rows", Int64.Type}, {"failure_count", Int64.Type}, {"metric_name", type text}, {"actual_value", type number}, {"comparison_operator", type text}, {"threshold_value", type number}, {"metric_unit", type text}, {"execution_time_s", type number}, {"failure_path", type text}, {"error_message", type text}, {"executed_at", type datetimezone}, {"executed_date", type date}, {"is_latest_invocation", type logical}, {"is_latest_rule_eval", type logical}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table metadata_data_quality_failures
+
+		column failure_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: failure_id
+
+			annotation SummarizationSetBy = User
+
+		column result_id
+			dataType: int64
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: result_id
+
+			annotation SummarizationSetBy = User
+
+		column source_batch_id
+			dataType: string
+			summarizeBy: none
+			sourceColumn: source_batch_id
+
+			annotation SummarizationSetBy = Automatic
+
+		column record_key_text
+			dataType: string
+			summarizeBy: none
+			sourceColumn: record_key_text
+
+			annotation SummarizationSetBy = Automatic
+
+		column column_name
+			dataType: string
+			summarizeBy: none
+			sourceColumn: column_name
+
+			annotation SummarizationSetBy = Automatic
+
+		column invalid_value_text
+			dataType: string
+			summarizeBy: none
+			sourceColumn: invalid_value_text
+
+			annotation SummarizationSetBy = Automatic
+
+		column expected_value
+			dataType: string
+			summarizeBy: none
+			sourceColumn: expected_value
+
+			annotation SummarizationSetBy = Automatic
+
+		column created_at
+			dataType: dateTime
+			formatString: yyyy-mm-dd hh:nn:ss
+			summarizeBy: none
+			sourceColumn: created_at
+
+			annotation SummarizationSetBy = Automatic
+
+		partition metadata_data_quality_failures = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT failure_id, result_id, source_batch_id, " & "record_key::text AS record_key_text, column_name, " & "invalid_value::text AS invalid_value_text, expected_value, created_at " & "FROM metadata.data_quality_failures",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"failure_id", Int64.Type}, {"result_id", Int64.Type}, {"source_batch_id", type text}, {"record_key_text", type text}, {"column_name", type text}, {"invalid_value_text", type text}, {"expected_value", type text}, {"created_at", type datetimezone}})
+					in
+						Typed
+
+		annotation PBI_ResultType = Table
+
+	table Param_Min_Budget_Flag
+
+		column 'Budget Filter Label'
+			dataType: string
+			summarizeBy: none
+			sourceColumn: Budget Filter Label
+			sortByColumn: 'Sort Order'
+
+			annotation SummarizationSetBy = Automatic
+
+		column 'Min Budget USD'
+			dataType: double
+			formatString: \$#,0;(\$#,0);\$0
+			summarizeBy: none
+			sourceColumn: Min Budget USD
+
+			annotation SummarizationSetBy = User
+
+		column 'Sort Order'
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: Sort Order
+
+			annotation SummarizationSetBy = User
+
+		partition Param_Min_Budget_Flag = m
+			mode: import
+			source =
+					let
+						Source = #table(type table [#"Budget Filter Label" = text, #"Min Budget USD" = number, #"Sort Order" = Int64.Type], {{"Studio Threshold (>= $1M)", 1000000, 1}, {"All Reported Budgets", 0, 2}})
+					in
+						Source
+
+		annotation PBI_ResultType = Table
+
+	table Param_Min_Vote_Count
+
+		column 'Min Vote Count'
+			dataType: int64
+			formatString: #,0
+			summarizeBy: none
+			sourceColumn: [Min Vote Count]
+
+			annotation SummarizationSetBy = User
+
+		partition Param_Min_Vote_Count = calculated
+			mode: import
+			source = SELECTCOLUMNS ( GENERATESERIES ( 0, 2000, 50 ), "Min Vote Count", [Value] )
+
+	table _Measures
+
+		column _Placeholder
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: _Placeholder
+
+			annotation SummarizationSetBy = Automatic
+
+		partition _Measures = m
+			mode: import
+			source =
+					let
+						Source = #table(type table [_Placeholder = text], {})
+					in
+						Source
+
+		annotation PBI_ResultType = Table
+
+	relationship rel_tmdb_fct_movie_dim_movie
+		fromColumn: fct_movie_daily_snapshot.movie_key
+		toColumn: dim_movie.movie_key
+
+	relationship rel_tmdb_fct_movie_release_date
+		fromColumn: fct_movie_daily_snapshot.release_date_key
+		toColumn: dim_release_date.date_key
+
+	relationship rel_tmdb_fct_movie_snapshot_date
+		fromColumn: fct_movie_daily_snapshot.snapshot_date_key
+		toColumn: dim_snapshot_date.date_key
+
+	relationship rel_tmdb_fct_tv_dim_tv
+		fromColumn: fct_tv_daily_snapshot.tv_key
+		toColumn: dim_tv.tv_key
+
+	relationship rel_tmdb_fct_tv_release_date
+		fromColumn: fct_tv_daily_snapshot.first_air_date_key
+		toColumn: dim_release_date.date_key
+
+	relationship rel_tmdb_fct_tv_snapshot_date
+		fromColumn: fct_tv_daily_snapshot.snapshot_date_key
+		toColumn: dim_snapshot_date.date_key
+
+	relationship rel_tmdb_bridge_genre_dim_movie
+		fromColumn: bridge_movie_genre.movie_key
+		toColumn: dim_movie.movie_key
+
+	relationship rel_tmdb_bridge_genre_dim_genre
+		fromColumn: bridge_movie_genre.genre_key
+		toColumn: dim_genre.genre_key
+
+	relationship rel_tmdb_bridge_cast_dim_movie
+		fromColumn: bridge_movie_cast.movie_key
+		toColumn: dim_movie.movie_key
+
+	relationship rel_tmdb_bridge_cast_dim_person
+		fromColumn: bridge_movie_cast.person_key
+		toColumn: dim_person.person_key
+
+	relationship rel_tmdb_transform_batch_log
+		fromColumn: metadata_transform_log.batch_id
+		toColumn: metadata_batch_log.batch_id
+
+	relationship rel_tmdb_dq_failures_results
+		fromColumn: metadata_data_quality_failures.result_id
+		toColumn: metadata_data_quality_results.result_id
+
+	relationship rel_tmdb_dq_failures_batch_log
+		isActive: false
+		fromColumn: metadata_data_quality_failures.source_batch_id
+		toColumn: metadata_batch_log.batch_id

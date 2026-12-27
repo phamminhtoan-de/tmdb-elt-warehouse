@@ -1,0 +1,33 @@
+table bridge_movie_genre
+	lineageTag: b79340de-50e2-4827-b7b9-2d4c092ed40a
+
+	column movie_key
+		dataType: string
+		isHidden
+		lineageTag: 5c28e85c-f9ea-4cd4-a8e7-01c9d4d2669a
+		summarizeBy: none
+		sourceColumn: movie_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column genre_key
+		dataType: string
+		isHidden
+		lineageTag: bafc8550-f521-4a47-a371-805ae3db4675
+		summarizeBy: none
+		sourceColumn: genre_key
+
+		annotation SummarizationSetBy = Automatic
+
+	partition bridge_movie_genre = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT movie_key, genre_key FROM gold_core.bridge_movie_genre",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"genre_key", type text}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

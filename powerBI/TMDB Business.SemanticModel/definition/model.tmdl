@@ -1,0 +1,57 @@
+model Model
+	culture: en-US
+	defaultPowerBIDataSourceVersion: powerBI_V3
+	sourceQueryCulture: en-US
+	valueFilterBehavior: independent
+	dataAccessOptions
+		legacyRedirects
+		returnErrorValuesAsNull
+
+annotation __PBI_TimeIntelligenceEnabled = 1
+
+annotation PBI_QueryOrder = ["dim_movie","dim_tv","dim_genre","dim_person","dim_release_date","dim_snapshot_date","fct_movie_daily_snapshot","fct_tv_daily_snapshot","bridge_movie_genre","bridge_movie_cast","metadata_batch_log","metadata_transform_log","metadata_data_quality_results","metadata_data_quality_failures","Param_Min_Budget_Flag","_Measures","pPgServer","pPgDatabase"]
+
+annotation PBI_ProTooling = ["TMDLView_Desktop","DevMode"]
+
+ref table DateTableTemplate_24ca9609-40b2-499c-910f-24a6e24be1e0
+ref table dim_movie
+ref table dim_tv
+ref table dim_genre
+ref table dim_person
+ref table dim_release_date
+ref table dim_snapshot_date
+ref table fct_movie_daily_snapshot
+ref table fct_tv_daily_snapshot
+ref table bridge_movie_genre
+ref table bridge_movie_cast
+ref table metadata_batch_log
+ref table metadata_transform_log
+ref table metadata_data_quality_results
+ref table metadata_data_quality_failures
+ref table Param_Min_Budget_Flag
+ref table Param_Min_Vote_Count
+ref table _Measures
+ref table FP_Finance_Metric
+ref table FP_Quality_Metric
+ref table LocalDateTable_2e9434bf-5f0a-4093-98ee-d70e9c64da94
+ref table LocalDateTable_e839d7e6-7edc-4f27-a712-0b6623b29af3
+ref table LocalDateTable_73c896ca-0d11-4ab3-907a-dddd3d4f1b02
+ref table LocalDateTable_bbffb7d9-189a-44a1-be80-5bbf462bba6c
+ref table LocalDateTable_248f8ac5-f15c-444e-8885-d7c9a87de6e8
+ref table LocalDateTable_c6e229ec-4678-4940-87eb-5215907a2cea
+ref table LocalDateTable_fb924a51-35ea-4521-9f54-27383e0334a4
+ref table LocalDateTable_4e35cf61-104e-4db2-8091-094705c769d5
+ref table LocalDateTable_abea7296-124f-486f-971a-6786cdf9833a
+ref table LocalDateTable_1ef80075-0c77-4211-bbd4-535c4b811caf
+ref table LocalDateTable_56c5e32d-4e2b-4325-8264-7481f2fd662f
+ref table LocalDateTable_ddb7d4ba-1e11-47ff-92a9-916db17eb23d
+ref table LocalDateTable_b12728bc-162c-41f8-bd3b-170d4ddaa9b3
+ref table LocalDateTable_1d0549af-7e9d-43f8-b4e2-293d99886388
+ref table LocalDateTable_48573f62-862e-4d60-8728-44fa3cee1217
+ref table LocalDateTable_128ecca9-0ede-41e4-9fee-0eb054ef8790
+ref table LocalDateTable_cab7f44a-9b9d-48af-8dcc-5e79a7b2be09
+ref table LocalDateTable_58b6b066-0626-4387-af03-640aa57eb273
+ref table LocalDateTable_3ab74d7f-d5b1-4e7c-a2f8-337ce58c02e3
+
+ref cultureInfo en-US
+

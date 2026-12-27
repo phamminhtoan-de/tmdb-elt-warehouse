@@ -1,0 +1,205 @@
+table metadata_batch_log
+	lineageTag: 5b06cc0e-1df2-4809-aed0-fc18e470ad52
+
+	column batch_id
+		dataType: string
+		lineageTag: ab7ea4c3-6e75-46cd-886c-097b28fc0a44
+		summarizeBy: none
+		sourceColumn: batch_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column run_id
+		dataType: string
+		lineageTag: aa7fe6bc-32fa-4b8d-9d7f-e8042a244786
+		summarizeBy: none
+		sourceColumn: run_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column source_name
+		dataType: string
+		lineageTag: 10810b7c-ede7-4dec-8e96-3777d725e5bb
+		summarizeBy: none
+		sourceColumn: source_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column entity_name
+		dataType: string
+		lineageTag: 25ea806d-a981-4ca4-b661-ddb642a15c24
+		summarizeBy: none
+		sourceColumn: entity_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column source_type
+		dataType: string
+		lineageTag: c266dd65-f427-4d1c-8589-58883e0852fe
+		summarizeBy: none
+		sourceColumn: source_type
+
+		annotation SummarizationSetBy = Automatic
+
+	column extract_mode
+		dataType: string
+		lineageTag: 7ae3702e-f035-43ac-9be0-b2ba72825e14
+		summarizeBy: none
+		sourceColumn: extract_mode
+
+		annotation SummarizationSetBy = Automatic
+
+	column watermark_start
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: 74b47ffe-699d-43a5-93c9-e4fbf4384df9
+		summarizeBy: none
+		sourceColumn: watermark_start
+
+		variation Variation
+			isDefault
+			relationship: 704a83c3-e450-433a-b306-07dd0d345bc7
+			defaultHierarchy: LocalDateTable_abea7296-124f-486f-971a-6786cdf9833a.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column watermark_end
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: 8b46a8bd-b71a-4d58-9913-0cb9443ae91d
+		summarizeBy: none
+		sourceColumn: watermark_end
+
+		variation Variation
+			isDefault
+			relationship: b1ad6adf-5757-4151-ab63-f32547f421c4
+			defaultHierarchy: LocalDateTable_1ef80075-0c77-4211-bbd4-535c4b811caf.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column watermark_applied
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 89f69372-0e36-4bd9-a824-c8cd9c8364b8
+		summarizeBy: none
+		sourceColumn: watermark_applied
+
+		annotation SummarizationSetBy = Automatic
+
+	column status
+		dataType: string
+		lineageTag: 7ca8b0b3-f2f6-4097-b5a0-c161c17c4ed1
+		summarizeBy: none
+		sourceColumn: status
+
+		annotation SummarizationSetBy = Automatic
+
+	column total_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: f859749d-ea81-4bba-96da-c087bda9ecfe
+		summarizeBy: sum
+		sourceColumn: total_records
+
+		annotation SummarizationSetBy = User
+
+	column total_files
+		dataType: int64
+		formatString: #,0
+		lineageTag: 4ae76637-fb13-42ca-92b9-f806de89108a
+		summarizeBy: sum
+		sourceColumn: total_files
+
+		annotation SummarizationSetBy = User
+
+	column total_bytes
+		dataType: int64
+		formatString: #,0
+		lineageTag: 214e7400-4ab2-4345-928a-832b824061b2
+		summarizeBy: sum
+		sourceColumn: total_bytes
+
+		annotation SummarizationSetBy = User
+
+	column retry_count
+		dataType: int64
+		formatString: 0
+		lineageTag: f71919fa-e440-44aa-9f05-0a7a8f8dc856
+		summarizeBy: sum
+		sourceColumn: retry_count
+
+		annotation SummarizationSetBy = User
+
+	column started_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: de85112e-7aed-4e0b-8988-a2a2bbc1a655
+		summarizeBy: none
+		sourceColumn: started_at
+
+		variation Variation
+			isDefault
+			relationship: 0bfa70f7-5ea4-4a5c-a589-350395bae80e
+			defaultHierarchy: LocalDateTable_56c5e32d-4e2b-4325-8264-7481f2fd662f.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column finished_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: e85fd6db-a7f9-4b10-ba56-fa74aec3a9cb
+		summarizeBy: none
+		sourceColumn: finished_at
+
+		variation Variation
+			isDefault
+			relationship: 81077b84-0405-4d1f-9880-d5b02722a053
+			defaultHierarchy: LocalDateTable_ddb7d4ba-1e11-47ff-92a9-916db17eb23d.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column started_date
+		dataType: dateTime
+		formatString: yyyy-mm-dd
+		lineageTag: 2f7b06d8-03d4-47f0-9b7e-416af3dd3326
+		summarizeBy: none
+		sourceColumn: started_date
+
+		variation Variation
+			isDefault
+			relationship: f254a9ee-fa5c-4455-a2af-4ec91ffcb7fe
+			defaultHierarchy: LocalDateTable_b12728bc-162c-41f8-bd3b-170d4ddaa9b3.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column duration_seconds
+		dataType: double
+		formatString: 0.0
+		lineageTag: e08a2060-4817-48b0-aca6-bc08dae8794f
+		summarizeBy: average
+		sourceColumn: duration_seconds
+
+		annotation SummarizationSetBy = User
+
+	column error_message
+		dataType: string
+		lineageTag: 0e29fb6f-8eac-489a-bb0f-5098c78fdfe8
+		summarizeBy: none
+		sourceColumn: error_message
+
+		annotation SummarizationSetBy = Automatic
+
+	partition metadata_batch_log = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT batch_id, run_id, source_name, entity_name, source_type, extract_mode, " & "watermark_start, watermark_end, watermark_applied, status, total_records, total_files, " & "total_bytes, retry_count, started_at, finished_at, " & "(started_at AT TIME ZONE 'UTC')::date AS started_date, " & "EXTRACT(EPOCH FROM (finished_at - started_at))::double precision AS duration_seconds, " & "error_message FROM metadata.batch_log",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"batch_id", type text}, {"run_id", type text}, {"source_name", type text}, {"entity_name", type text}, {"source_type", type text}, {"extract_mode", type text}, {"watermark_start", type datetimezone}, {"watermark_end", type datetimezone}, {"watermark_applied", type logical}, {"status", type text}, {"total_records", Int64.Type}, {"total_files", Int64.Type}, {"total_bytes", Int64.Type}, {"retry_count", Int64.Type}, {"started_at", type datetimezone}, {"finished_at", type datetimezone}, {"started_date", type date}, {"duration_seconds", type number}, {"error_message", type text}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

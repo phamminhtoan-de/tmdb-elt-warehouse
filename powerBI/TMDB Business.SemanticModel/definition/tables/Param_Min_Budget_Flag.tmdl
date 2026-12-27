@@ -1,0 +1,41 @@
+table Param_Min_Budget_Flag
+	lineageTag: 8c495e1f-f44b-4d22-9e17-7873f8c43d2f
+
+	column 'Budget Filter Label'
+		dataType: string
+		lineageTag: 243fab41-2e81-47dd-875e-79471a1bb460
+		summarizeBy: none
+		sourceColumn: Budget Filter Label
+		sortByColumn: 'Sort Order'
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'Min Budget USD'
+		dataType: double
+		formatString: \$#,0;(\$#,0);\$0
+		lineageTag: fc0ae313-5bbc-431f-b8e8-863741aa36d0
+		summarizeBy: none
+		sourceColumn: Min Budget USD
+
+		annotation SummarizationSetBy = User
+
+	column 'Sort Order'
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: a6f31d2c-6779-4bbc-bc74-f7292ab66af1
+		summarizeBy: none
+		sourceColumn: Sort Order
+
+		annotation SummarizationSetBy = User
+
+	partition Param_Min_Budget_Flag = m
+		mode: import
+		source =
+				let
+					Source = #table(type table [#"Budget Filter Label" = text, #"Min Budget USD" = number, #"Sort Order" = Int64.Type], {{"Studio Threshold (>= $1M)", 1000000, 1}, {"All Reported Budgets", 0, 2}})
+				in
+					Source
+
+	annotation PBI_ResultType = Table
+

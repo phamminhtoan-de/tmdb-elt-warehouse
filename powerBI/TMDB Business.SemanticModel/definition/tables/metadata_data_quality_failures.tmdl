@@ -1,0 +1,87 @@
+table metadata_data_quality_failures
+	lineageTag: 658ac6e9-fcae-4ceb-9e57-155652c39bb7
+
+	column failure_id
+		dataType: int64
+		formatString: 0
+		lineageTag: 33cf2423-1d51-4c18-b120-8829cd80e218
+		summarizeBy: none
+		sourceColumn: failure_id
+
+		annotation SummarizationSetBy = User
+
+	column result_id
+		dataType: int64
+		formatString: 0
+		lineageTag: 964bde06-b5d5-40e3-ae42-6b256ab297e8
+		summarizeBy: none
+		sourceColumn: result_id
+
+		annotation SummarizationSetBy = User
+
+	column source_batch_id
+		dataType: string
+		lineageTag: d7bd7463-3bd7-4472-9344-4cea6cf09352
+		summarizeBy: none
+		sourceColumn: source_batch_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column record_key_text
+		dataType: string
+		lineageTag: 4383dff8-8bbd-46ec-a52e-35763585692c
+		summarizeBy: none
+		sourceColumn: record_key_text
+
+		annotation SummarizationSetBy = Automatic
+
+	column column_name
+		dataType: string
+		lineageTag: 241db1a1-5297-4f9f-864a-88b3a9935cee
+		summarizeBy: none
+		sourceColumn: column_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column invalid_value_text
+		dataType: string
+		lineageTag: 692c0d18-9e82-4071-84d5-62937595a5f5
+		summarizeBy: none
+		sourceColumn: invalid_value_text
+
+		annotation SummarizationSetBy = Automatic
+
+	column expected_value
+		dataType: string
+		lineageTag: 4ba6c2e2-353c-4614-8de9-7e4c897f871d
+		summarizeBy: none
+		sourceColumn: expected_value
+
+		annotation SummarizationSetBy = Automatic
+
+	column created_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: 0ff11581-efe5-4644-9ff8-d953d2a96d0f
+		summarizeBy: none
+		sourceColumn: created_at
+
+		variation Variation
+			isDefault
+			relationship: a03c3cd2-7a54-498d-8e38-a9756bfe9b7d
+			defaultHierarchy: LocalDateTable_3ab74d7f-d5b1-4e7c-a2f8-337ce58c02e3.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	partition metadata_data_quality_failures = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT failure_id, result_id, source_batch_id, " & "record_key::text AS record_key_text, column_name, " & "invalid_value::text AS invalid_value_text, expected_value, created_at " & "FROM metadata.data_quality_failures",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"failure_id", Int64.Type}, {"result_id", Int64.Type}, {"source_batch_id", type text}, {"record_key_text", type text}, {"column_name", type text}, {"invalid_value_text", type text}, {"expected_value", type text}, {"created_at", type datetimezone}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

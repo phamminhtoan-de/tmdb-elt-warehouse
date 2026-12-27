@@ -1,0 +1,16 @@
+table Param_Min_Vote_Count
+	lineageTag: 3d678706-e81b-4ecb-a0be-d804f3b9a5f3
+
+	column 'Min Vote Count'
+		dataType: int64
+		formatString: #,0
+		lineageTag: 2a700607-4207-4706-bd29-127ba6411f5e
+		summarizeBy: none
+		sourceColumn: [Min Vote Count]
+
+		annotation SummarizationSetBy = User
+
+	partition Param_Min_Vote_Count = calculated
+		mode: import
+		source = SELECTCOLUMNS ( GENERATESERIES ( 0, 2000, 50 ), "Min Vote Count", [Value] )
+

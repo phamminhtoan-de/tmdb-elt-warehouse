@@ -1,0 +1,122 @@
+table dim_person
+	lineageTag: df969528-1d5e-416b-929e-8d6845b6efeb
+
+	column person_key
+		dataType: string
+		isHidden
+		lineageTag: 6aef83d9-78e1-4a67-aaf7-9fe8f8e93959
+		summarizeBy: none
+		sourceColumn: person_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column person_id
+		dataType: int64
+		formatString: 0
+		lineageTag: 38272965-0e0a-41e3-b3f1-9e916106ec99
+		summarizeBy: none
+		sourceColumn: person_id
+
+		annotation SummarizationSetBy = User
+
+	column name
+		dataType: string
+		lineageTag: 442d7552-04aa-40e2-83a1-e7f18a30789e
+		summarizeBy: none
+		sourceColumn: name
+
+		annotation SummarizationSetBy = Automatic
+
+	column gender
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: d4d95e69-a738-4de6-8a89-9c10dc786436
+		summarizeBy: none
+		sourceColumn: gender
+
+		annotation SummarizationSetBy = User
+
+	column gender_label
+		dataType: string
+		lineageTag: 0a89c833-82aa-46d5-ad11-7ad01f92dddb
+		summarizeBy: none
+		sourceColumn: gender_label
+
+		annotation SummarizationSetBy = Automatic
+
+	column known_for_department
+		dataType: string
+		lineageTag: 2b0e96ec-6273-4fc5-b792-e58dda819a70
+		summarizeBy: none
+		sourceColumn: known_for_department
+
+		annotation SummarizationSetBy = Automatic
+
+	column birthday
+		dataType: dateTime
+		formatString: yyyy-mm-dd
+		lineageTag: c22b6e80-82ee-424d-9ec3-6359c2dd6bac
+		summarizeBy: none
+		sourceColumn: birthday
+
+		variation Variation
+			isDefault
+			relationship: dc2a46d0-94af-438a-a2c1-258be5cd64f0
+			defaultHierarchy: LocalDateTable_248f8ac5-f15c-444e-8885-d7c9a87de6e8.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column place_of_birth
+		dataType: string
+		lineageTag: e6690740-36a4-43d9-9220-e62d783d90a7
+		summarizeBy: none
+		sourceColumn: place_of_birth
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_inferred_member
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 91100862-2791-4065-894c-1951e35db053
+		summarizeBy: none
+		sourceColumn: is_inferred_member
+
+		annotation SummarizationSetBy = Automatic
+
+	column profile_status
+		dataType: string
+		lineageTag: 8c1b28a7-580c-453c-9a33-a212cd3fa3af
+		summarizeBy: none
+		sourceColumn: profile_status
+
+		annotation SummarizationSetBy = Automatic
+
+	column updated_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: a313990c-e84f-46fa-843d-cd7c41830a61
+		summarizeBy: none
+		sourceColumn: updated_at
+
+		variation Variation
+			isDefault
+			relationship: 26f431f5-3ae5-4517-b22e-7fca594cc452
+			defaultHierarchy: LocalDateTable_c6e229ec-4678-4940-87eb-5215907a2cea.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	partition dim_person = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT person_key, person_id, " & "COALESCE(NULLIF(TRIM(name), ''), 'Unknown') AS name, gender, " & "CASE gender WHEN 1 THEN 'Female' WHEN 2 THEN 'Male' WHEN 3 THEN 'Non-Binary' ELSE 'Not Specified' END AS gender_label, " & "COALESCE(NULLIF(TRIM(known_for_department), ''), 'Unknown') AS known_for_department, " & "birthday, place_of_birth, is_inferred_member, " & "CASE WHEN is_inferred_member THEN 'Inferred Member' ELSE 'Full Profile' END AS profile_status, " & "updated_at FROM gold_core.dim_person",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"person_key", type text}, {"person_id", Int64.Type}, {"name", type text}, {"gender", Int64.Type}, {"gender_label", type text}, {"known_for_department", type text}, {"birthday", type date}, {"place_of_birth", type text}, {"is_inferred_member", type logical}, {"profile_status", type text}, {"updated_at", type datetimezone}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

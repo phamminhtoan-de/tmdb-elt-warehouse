@@ -1,0 +1,51 @@
+table FP_Quality_Metric
+	lineageTag: 7752bd94-c293-466a-9ee2-c1621b4dfc59
+
+	column FP_Quality_Metric
+		dataType: string
+		lineageTag: f75b6c4a-5def-458f-8867-5b324ec783c6
+		summarizeBy: none
+		sourceColumn: [Value1]
+		sortByColumn: 'FP_Quality_Metric Order'
+
+		relatedColumnDetails
+			groupByColumn: 'FP_Quality_Metric Fields'
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'FP_Quality_Metric Fields'
+		dataType: string
+		isHidden
+		lineageTag: 3543d7b7-9949-4ef9-ae75-5b96c0c59bc7
+		summarizeBy: none
+		sourceColumn: [Value2]
+		sortByColumn: 'FP_Quality_Metric Order'
+
+		extendedProperty ParameterMetadata =
+				{
+				  "version": 3,
+				  "kind": 2
+				}
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'FP_Quality_Metric Order'
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 98d7542b-2aa5-4a97-8359-6dd57e5b7814
+		summarizeBy: none
+		sourceColumn: [Value3]
+
+		annotation SummarizationSetBy = User
+
+	partition FP_Quality_Metric = calculated
+		mode: import
+		source =
+				{
+					( "Bayesian Weighted Rating", NAMEOF ( '_Measures'[Bayesian Weighted Rating] ), 0 ),
+					( "Vote-Weighted Avg Rating", NAMEOF ( '_Measures'[Vote-Weighted Avg Rating] ), 1 ),
+					( "Avg Popularity", NAMEOF ( '_Measures'[Avg Popularity] ), 2 ),
+					( "Total Votes", NAMEOF ( '_Measures'[Total Votes] ), 3 )
+				}
+

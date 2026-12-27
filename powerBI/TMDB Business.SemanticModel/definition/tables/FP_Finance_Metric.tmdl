@@ -1,0 +1,52 @@
+table FP_Finance_Metric
+	lineageTag: 5a88de72-76c4-4484-bbf4-dc8a996270f3
+
+	column FP_Finance_Metric
+		dataType: string
+		lineageTag: 29fcd8bb-aad5-45ca-8f57-657dc382a43e
+		summarizeBy: none
+		sourceColumn: [Value1]
+		sortByColumn: 'FP_Finance_Metric Order'
+
+		relatedColumnDetails
+			groupByColumn: 'FP_Finance_Metric Fields'
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'FP_Finance_Metric Fields'
+		dataType: string
+		isHidden
+		lineageTag: 977df8b7-2714-485c-997d-6a0973560663
+		summarizeBy: none
+		sourceColumn: [Value2]
+		sortByColumn: 'FP_Finance_Metric Order'
+
+		extendedProperty ParameterMetadata =
+				{
+				  "version": 3,
+				  "kind": 2
+				}
+
+		annotation SummarizationSetBy = Automatic
+
+	column 'FP_Finance_Metric Order'
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 319e13c0-7a6e-4e50-877c-78e41da18c0e
+		summarizeBy: none
+		sourceColumn: [Value3]
+
+		annotation SummarizationSetBy = User
+
+	partition FP_Finance_Metric = calculated
+		mode: import
+		source =
+				{
+					( "Total Revenue (Complete)", NAMEOF ( '_Measures'[Total Revenue (Complete)] ), 0 ),
+					( "Total Profit (Complete)", NAMEOF ( '_Measures'[Total Profit (Complete)] ), 1 ),
+					( "Portfolio ROI %", NAMEOF ( '_Measures'[Portfolio ROI %] ), 2 ),
+					( "Median ROI %", NAMEOF ( '_Measures'[Median ROI %] ), 3 ),
+					( "Profitable Movies %", NAMEOF ( '_Measures'[Profitable Movies %] ), 4 )
+				}
+

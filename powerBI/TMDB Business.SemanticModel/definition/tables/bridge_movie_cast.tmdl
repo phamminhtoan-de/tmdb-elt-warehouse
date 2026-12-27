@@ -1,0 +1,87 @@
+table bridge_movie_cast
+	lineageTag: 77482160-490a-45e7-b4d6-c1760dbd3f78
+
+	column movie_key
+		dataType: string
+		isHidden
+		lineageTag: 3e3e6ea3-d860-478c-bd5b-c70cfa3d8893
+		summarizeBy: none
+		sourceColumn: movie_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column person_key
+		dataType: string
+		isHidden
+		lineageTag: 687b8ddd-80a0-4fa9-a3d3-54e39776d98b
+		summarizeBy: none
+		sourceColumn: person_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column cast_order
+		dataType: int64
+		formatString: 0
+		lineageTag: f6eb4a63-4acb-454b-bb2a-ab6041b8135e
+		summarizeBy: none
+		sourceColumn: cast_order
+
+		annotation SummarizationSetBy = User
+
+	column characters
+		dataType: string
+		lineageTag: c3145935-f3eb-4038-a0e0-2afc51dad191
+		summarizeBy: none
+		sourceColumn: characters
+
+		annotation SummarizationSetBy = Automatic
+
+	column role_count
+		dataType: int64
+		formatString: 0
+		lineageTag: 87d75385-d5fc-46bb-b748-a9d3aa81d7ca
+		summarizeBy: sum
+		sourceColumn: role_count
+
+		annotation SummarizationSetBy = User
+
+	column cast_billing_tier
+		dataType: string
+		lineageTag: 406383a6-639d-4bcd-a242-d2a4e67db39d
+		summarizeBy: none
+		sourceColumn: cast_billing_tier
+		sortByColumn: cast_billing_tier_sort
+
+		annotation SummarizationSetBy = Automatic
+
+	column cast_billing_tier_sort
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 2ffb326d-28ed-47d2-bb0d-395593c5385c
+		summarizeBy: none
+		sourceColumn: cast_billing_tier_sort
+
+		annotation SummarizationSetBy = User
+
+	column is_top5_cast
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: bd1253e3-8fa1-4dfe-aaff-a8e93c3ca963
+		summarizeBy: none
+		sourceColumn: is_top5_cast
+
+		annotation SummarizationSetBy = Automatic
+
+	partition bridge_movie_cast = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT movie_key, person_key, cast_order, characters, role_count, " & "CASE WHEN cast_order IS NULL THEN 'Unknown' WHEN cast_order = 0 THEN 'Lead (Order 0)' WHEN cast_order <= 4 THEN 'Principal (1-4)' WHEN cast_order <= 14 THEN 'Supporting (5-14)' ELSE 'Ensemble / Minor (15+)' END AS cast_billing_tier, " & "CASE WHEN cast_order IS NULL THEN 99 WHEN cast_order = 0 THEN 1 WHEN cast_order <= 4 THEN 2 WHEN cast_order <= 14 THEN 3 ELSE 4 END AS cast_billing_tier_sort, " & "(cast_order IS NOT NULL AND cast_order <= 4) AS is_top5_cast " & "FROM gold_core.bridge_movie_cast",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"person_key", type text}, {"cast_order", Int64.Type}, {"characters", type text}, {"role_count", Int64.Type}, {"cast_billing_tier", type text}, {"cast_billing_tier_sort", Int64.Type}, {"is_top5_cast", type logical}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

@@ -9,34 +9,23 @@
 [![dbt Core](https://img.shields.io/badge/dbt_Core-1.10.15-FF694B.svg?style=flat&logo=dbt&logoColor=white)](https://www.getdbt.com/)
 [![MinIO](https://img.shields.io/badge/MinIO-S3--Compatible-C72E49.svg?style=flat&logo=minio&logoColor=white)](https://min.io/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?style=flat&logo=docker&logoColor=white)](https://www.docker.com/)
+[![Power BI](https://img.shields.io/badge/Power_BI-PBIP_%7C_TMDL-F2C811.svg?style=flat&logo=powerbi&logoColor=black)](https://powerbi.microsoft.com/)
 
 ---
 
 ## 1. Overview
 
 - **Project Name:** TMDB ELT Warehouse
-- **Objective:** Build an automated ELT pipeline that extracts data from TMDB daily, lands raw Parquet files in MinIO, loads them into PostgreSQL, and transforms them with dbt across the Bronze → Silver → Gold layers.
+- **Objective:** Build an automated ELT pipeline that extracts data from TMDB daily, lands raw Parquet files in MinIO, loads them into PostgreSQL, transforms them with dbt across the Bronze → Silver → Gold layers, and serves a 7-page Power BI executive report built on the Star Schema and operational metadata.
 - **Problem Statement:** The TMDB API only returns current ratings, vote counts, and revenue at query time without providing daily historical snapshots. This system collects data on a schedule, preserves historical snapshots, deduplicates by day, and supports safe idempotent reruns without loading duplicate records.
 - **Target Audience:** Data Engineers, Data Analysts, SQL users, and BI tools analyzing movie, TV, and cast data.
 - **Status:** Completed
-
-### Key Features
-- [x] Daily scheduled ingestion of 4 entity groups (`movie_genres`, `movies`, `tv`, `people`) orchestrated by Airflow.
-- [x] `full` mode defaults to TMDB Daily ID Exports ordered by descending popularity; `incremental` mode calls the Changes API by UTC date window.
-- [x] Atomic batch sealing on MinIO using Snappy-compressed Parquet files and a `_SUCCESS` manifest.
-- [x] Safe stop-and-resume in `full` mode backed by PostgreSQL checkpoints, per-run limits (`max_batches_per_run`, `max_duration_minutes`), Airflow Variable `tmdb_extract_stop`, and `SIGINT`/`SIGTERM` signal handling.
-- [x] Idempotent loading via PostgreSQL `COPY` with manifest row-count reconciliation and automatic rollback on failure.
-- [x] Re-loading sealed batches from MinIO (`source=parquet`) using `pending_only`, `specific_runs`, `date_range`, or `all` scopes, plus `dry_run` support.
-- [x] Soft-delete handling for removed TMDB records (HTTP 404 → `is_deleted=true`), excluded from current views while retaining earlier observations.
-- [x] Per-entity PostgreSQL advisory locks to prevent concurrent overlapping writes.
-- [x] 27 dbt models transforming data through Silver (staging, intermediate) and Gold (Star Schema + 7 OBT analytics marts) with automated data quality checks.
-- [x] Local CLI supporting `extract`, `load` (auto-scanning pending batches or targeting `--run-id`), and `all`.
 
 ---
 
 ## 2. Architecture
 
-The system follows an **ELT** architecture. Airflow orchestrates Python jobs that fetch data from the TMDB API, write Parquet files with a `_SUCCESS` manifest to MinIO, and load raw payloads into the PostgreSQL `bronze` schema via `COPY`. dbt runs SQL transformations directly inside PostgreSQL to clean, deduplicate, and aggregate records into a Star Schema (`gold_core`) and reporting marts (`gold_analytics`). When `source=parquet` is selected, Airflow skips TMDB API calls and reads sealed batches directly from MinIO.
+The system follows an **ELT** architecture. Airflow orchestrates Python jobs that fetch data from the TMDB API, write Parquet files with a `_SUCCESS` manifest to MinIO, and load raw payloads into the PostgreSQL `bronze` schema via `COPY`. dbt runs SQL transformations directly inside PostgreSQL to clean, deduplicate, and aggregate records into a Star Schema (`gold_core`) and reporting marts (`gold_analytics`). Power BI (`TMDB Business.pbip`) connects directly to the PostgreSQL `gold_core` Star Schema and `metadata` tables for executive reporting, while `gold_analytics` provides flat OBT marts for ad-hoc SQL and BI queries. When `source=parquet` is selected, Airflow skips TMDB API calls and reads sealed batches directly from MinIO.
 
 ```mermaid
 flowchart TD
@@ -57,7 +46,8 @@ flowchart TD
     D -.-> M
     F & G & H -.->|dbt tests| M
     M -.->|Failed records| Q["MinIO · quarantine/"]
-    H --> I["SQL / BI"]
+    G & M --> P["Power BI · TMDB Business (.pbip)"]
+    H --> I["SQL / Ad-hoc BI"]
 ```
 
 | Layer | Storage | Tables / Models | Role |
@@ -68,6 +58,7 @@ flowchart TD
 | Silver Intermediate | `silver_int` | 7 models | Selects latest versions, deduplicates by day, flattens cast/genre arrays, merges people records |
 | Gold Core | `gold_core` | 9 models | 5 dimensions, 2 daily snapshot facts, and 2 many-to-many bridge tables |
 | Gold Analytics | `gold_analytics` | 7 models | 7 flat OBT tables ready for SQL querying and BI |
+| BI / Reporting | Power BI (`powerBI/`) | 7 pages, 134 DAX measures | Version-controlled `.pbip` project (PBIR + TMDL) querying `gold_core` and `metadata` for executive dashboards |
 
 ---
 
@@ -81,6 +72,7 @@ flowchart TD
 | Data Warehouse | PostgreSQL 16, `psycopg2-binary` | Hosts `bronze`, `silver_*`, `gold_*`, and `metadata` schemas with fast `COPY` loading |
 | Transformation | `dbt-core` 1.10.15, `dbt-postgres` 1.10.2 | Runs 27 SQL models across Silver/Gold, `on-run-end` transform/DQ hooks, and data quality tests |
 | Deployment | Docker Compose | Packages and orchestrates MinIO, the Airflow metadata DB, and Airflow |
+| BI & Reporting | Power BI Desktop (`.pbip`, PBIR 2.0, TMDL) | Hosts the `TMDB Business` semantic model (PostgreSQL import via `pPgServer`/`pPgDatabase`) and 7-page interactive dashboard |
 
 ---
 
@@ -122,6 +114,10 @@ tmdb-elt-warehouse/
 │       └── marts/
 │           ├── core/                  # 9 dim_*, fct_*, bridge_* models (gold_core)
 │           └── analytics/             # 7 mart_*_analytics models (gold_analytics)
+├── powerBI/
+│   ├── TMDB Business.pbip             # Power BI Project entry point (Git-tracked)
+│   ├── TMDB Business.Report/          # PBIR report definition (7 pages, 12 visuals/page, custom theme)
+│   └── TMDB Business.SemanticModel/   # TMDL semantic model (tables, 32 relationships, 134 DAX measures, scripts)
 ├── src/
 │   ├── cli.py                         # CLI entrypoint: extract / load / all / logs
 │   ├── data_quality.py                # dbt DQ runner and MinIO failure archiver
@@ -386,6 +382,7 @@ docker compose exec -T airflow /opt/venvs/pipeline/bin/python -m src.data_qualit
 - PostgreSQL >= 16 (the `airflow-db` Compose service only stores Airflow metadata; create a target warehouse database such as `tmdb_warehouse` with a user permitted to create schemas and tables)
 - TMDB API Read Access Token
 - Python 3.12 (for local CLI runs or unit testing)
+- Power BI Desktop (Windows, optional — required to open and refresh `powerBI/TMDB Business.pbip`)
 
 ### Installation
 
@@ -491,12 +488,51 @@ python -m src.cli logs --run-id a8f1c2
 
 ---
 
-## 11. Results & Future Improvements
+## 11. Power BI Dashboard & Reporting
+
+### Project Format & Git Hygiene
+
+The reporting layer under `powerBI/` uses the **Power BI Project (`.pbip`)** format, separating report presentation (`TMDB Business.Report/`, PBIR 2.0) and data modeling (`TMDB Business.SemanticModel/`, TMDL) into plain-text files for clean Git versioning and diffs. Binary exports (`powerBI/*.pbix`) and local desktop cache/binding files (`**/.pbi/cache.abf`, `**/.pbi/localSettings.json`) are excluded via `.gitignore`.
+
+### Semantic Model (`TMDB Business.SemanticModel/`)
+
+- **PostgreSQL Parameters (`definition/expressions.tmdl`):** Connects in Import mode using `pPgServer` (default `"localhost:5432"`) and `pPgDatabase` (default `"tmdb_warehouse"`).
+- **Tables & Relationships:** Imports the `gold_core` Star Schema (`dim_movie`, `dim_tv`, `dim_genre`, `dim_person`, `dim_release_date`, `dim_snapshot_date`, `fct_movie_daily_snapshot`, `fct_tv_daily_snapshot`, `bridge_movie_genre`, `bridge_movie_cast`) and 4 operational/data quality tables from `metadata` (`batch_log`, `transform_log`, `data_quality_results`, `data_quality_failures`), connected across **32 relationships** in `definition/relationships.tmdl`.
+- **DAX Measures (`definition/tables/_Measures.tmdl`):** Centralizes **134 measures** organized into 9 display folders: `01_Core_Catalog`, `02_BoxOffice_Finance`, `03_Rating_Popularity`, `04_TV_Analytics`, `05_Cast_Talent`, `06_Snapshot_Trends`, `07_Data_Quality_Ops`, `08_Parameters_and_UI`, and `Studio Business`.
+- **Dynamic Parameters & TMDL Scripts:**
+  - Field Parameters: `FP_Finance_Metric` (revenue, profit, portfolio ROI %, median ROI %, profitable movies %) and `FP_Quality_Metric` (Bayesian weighted rating, vote-weighted avg rating, avg popularity, total votes).
+  - What-if / Filter Parameters: `Param_Min_Budget_Flag` (`Studio Threshold (>= $1M)` vs. `All Reported Budgets`) and `Param_Min_Vote_Count` (`0` to `2,000`, step `50`).
+  - Saved TMDL View scripts under `TMDLScripts/`: `TMDL 1-click.tmdl` (full bootstrap script), `Script 1.tmdl` (`_Measures` table definition), and `Script 2.tmdl` (safe `is_active` query patch for `dim_movie` and `dim_tv`).
+
+### 7-Page Executive Report (`TMDB Business.Report/`)
+
+All pages use a `1440×810` canvas, the custom **`TMDB Studio Executive (Light)`** theme, and 12 visuals per page (ordered per `definition/pages/pages.json`):
+
+| # | Page Name | Key Visuals & Metrics | Slicers |
+|---|-----------|----------------------|---------|
+| 1 | **Movie Performance** | Released movies, films with votes, simple avg rating, avg popularity, total votes, yearly release/popularity combo trend, rating-vs-popularity scatter, and movie detail table | Release year, original language, movie title |
+| 2 | **Genre Releases** | Genre coverage, genres per film, film-genre pairs, release volume by year and decade, top genres bar chart, and genre-by-year table | Genre, release year, original language |
+| 3 | **Genre Ratings** | Mean vs. vote-weighted genre ratings, rated titles and vote counts by genre, yearly rating trend, and genre comparison scatter/table | Release year, original language, genre |
+| 4 | **Box Office & ROI** | Financial coverage rate, matched cost/sales, film profit, ROI %, yearly budget vs. revenue trend, `budget_tier` breakdown, and movie-level financial table | Release year, original language, movie title |
+| 5 | **TV Series** | Active TV series, total/avg seasons and episodes, avg episodes per season, breakdowns by `tv_type` and `season_bucket`, yearly trend, and series detail table | Release year, TV series name, TV type |
+| 6 | **People & Roles** | Performers count, film credits, character roles, first-billed counts, distributions by `cast_billing_tier` and `known_for_department`, plus person profile and filmography tables | Person ID, person name, movie title |
+| 7 | **Cast in Top Films** | High-rated performers, repeat performers, high-rated film/lead/top-five credits, billing tier breakdown, qualifying top-film table, and dynamic vote threshold filtering | `Min Vote Count`, release year, person name |
+
+### Opening & Refreshing Locally
+
+1. Ensure the ELT pipeline has populated the `gold_core` and `metadata` schemas in PostgreSQL.
+2. Open `powerBI/TMDB Business.pbip` in **Power BI Desktop**.
+3. If connecting to a different PostgreSQL host or database, update `pPgServer` and `pPgDatabase` via **Transform data → Edit parameters**, then click **Refresh**.
+
+---
+
+## 12. Results & Future Improvements
 
 ### Results & Output
 
 - Complete end-to-end data warehouse operating between **MinIO (`tmdb-raw`)** and **PostgreSQL** across `bronze`, `silver_stg`, `silver_int`, `gold_core`, `gold_analytics`, and `metadata` (6 operational and DQ tables).
 - **27 dbt models** covering JSONB flattening, daily deduplication, Star Schema modeling, and **7 OBT reporting marts** (`gold_analytics`), backed by MinIO Parquet `quarantine/` archival and offline `unittest` coverage.
+- **7-page Power BI executive dashboard** (`powerBI/TMDB Business.pbip`) with **134 DAX measures**, custom studio theme, dynamic field/threshold parameters, and Git-tracked PBIR/TMDL definitions.
 - Sample query returning the top 10 movies by ROI:
 
 ```sql
@@ -507,14 +543,7 @@ ORDER BY roi DESC, movie_id
 LIMIT 10;
 ```
 
-### Future Improvements
-
-- **BI Dashboards & dbt Docs Hosting:** Connect `gold_analytics` tables to Metabase, Apache Superset, or Power BI and publish dbt Docs automatically.
-- **Operational Alerting:** Add Slack/Discord webhook notifications for Airflow task failures and `FAIL`/`ERROR` entries in `metadata.data_quality_results`.
-
----
-
-## 12. References & Author
+## 13. References & Author
 
 ### References
 
@@ -523,6 +552,7 @@ LIMIT 10;
 - [Apache Airflow Documentation](https://airflow.apache.org/docs/)
 - [dbt Core Documentation](https://docs.getdbt.com/docs/introduction)
 - [MinIO Documentation](https://min.io/docs/minio/container/index.html)
+- [Power BI Projects (PBIP) & TMDL Documentation](https://learn.microsoft.com/en-us/power-bi/developer/projects/projects-overview)
 
 ### Author
 

@@ -1,0 +1,251 @@
+table metadata_data_quality_results
+	lineageTag: ee99f2e9-68d4-47f5-bb31-9f22739f8c11
+
+	column result_id
+		dataType: int64
+		formatString: 0
+		lineageTag: c388d6ec-58ca-478a-b4e2-08cddd664958
+		summarizeBy: none
+		sourceColumn: result_id
+
+		annotation SummarizationSetBy = User
+
+	column invocation_id
+		dataType: string
+		lineageTag: 8a53b926-1e80-4541-b15f-1857ad6685cd
+		summarizeBy: none
+		sourceColumn: invocation_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column airflow_run_id
+		dataType: string
+		lineageTag: e29d9c7d-1418-4b1e-b0fb-40c0032e623c
+		summarizeBy: none
+		sourceColumn: airflow_run_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column test_unique_id
+		dataType: string
+		lineageTag: 6f6365f0-ff1d-47d2-a07f-b8b3ab43969e
+		summarizeBy: none
+		sourceColumn: test_unique_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column model_name
+		dataType: string
+		lineageTag: edfd0118-ff2c-4bb4-91e0-f7ef854bd5de
+		summarizeBy: none
+		sourceColumn: model_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column target_layer
+		dataType: string
+		lineageTag: 9db53b75-5f49-4e1b-9498-92bd4810e576
+		summarizeBy: none
+		sourceColumn: target_layer
+
+		annotation SummarizationSetBy = Automatic
+
+	column rule_id
+		dataType: string
+		lineageTag: dd45fa00-45e2-44b9-9e4b-b737794a9be6
+		summarizeBy: none
+		sourceColumn: rule_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column rule_version
+		dataType: string
+		lineageTag: 068bfe47-1442-4cac-8cf5-a92a8fd27c78
+		summarizeBy: none
+		sourceColumn: rule_version
+
+		annotation SummarizationSetBy = Automatic
+
+	column test_name
+		dataType: string
+		lineageTag: 829e044a-b63e-462c-8783-fa0245b5a093
+		summarizeBy: none
+		sourceColumn: test_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column test_type
+		dataType: string
+		lineageTag: 67a44511-00d3-4b2d-a549-a941ca9b8b6f
+		summarizeBy: none
+		sourceColumn: test_type
+
+		annotation SummarizationSetBy = Automatic
+
+	column dimension
+		dataType: string
+		lineageTag: 0ad14588-580b-4103-b65b-f7f6dac2b5a0
+		summarizeBy: none
+		sourceColumn: dimension
+
+		annotation SummarizationSetBy = Automatic
+
+	column severity
+		dataType: string
+		lineageTag: 6928e4d1-fb2c-4b5a-a3e7-11aad4ab7b0f
+		summarizeBy: none
+		sourceColumn: severity
+
+		annotation SummarizationSetBy = Automatic
+
+	column status
+		dataType: string
+		lineageTag: ea8a9f0d-492f-4fea-9611-81a0eeb21839
+		summarizeBy: none
+		sourceColumn: status
+
+		annotation SummarizationSetBy = Automatic
+
+	column evaluated_rows
+		dataType: int64
+		formatString: #,0
+		lineageTag: 56e16b1e-cc58-48eb-9b3e-34072ba8da8d
+		summarizeBy: sum
+		sourceColumn: evaluated_rows
+
+		annotation SummarizationSetBy = User
+
+	column failure_count
+		dataType: int64
+		formatString: #,0
+		lineageTag: 04cc5e73-f84a-4e73-8498-f8f1ecd6b262
+		summarizeBy: none
+		sourceColumn: failure_count
+
+		annotation SummarizationSetBy = User
+
+	column metric_name
+		dataType: string
+		lineageTag: 5c68cae4-f086-4b6c-a6e7-dc988d96f35b
+		summarizeBy: none
+		sourceColumn: metric_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column actual_value
+		dataType: double
+		lineageTag: 84cc2756-122b-4dc5-811e-ed2219120f8c
+		summarizeBy: none
+		sourceColumn: actual_value
+
+		annotation SummarizationSetBy = User
+
+	column comparison_operator
+		dataType: string
+		lineageTag: 2cc2de01-b201-4584-a0a3-e4ffc617e721
+		summarizeBy: none
+		sourceColumn: comparison_operator
+
+		annotation SummarizationSetBy = Automatic
+
+	column threshold_value
+		dataType: double
+		lineageTag: 64786fce-aa6f-4192-ac26-68575276dadc
+		summarizeBy: none
+		sourceColumn: threshold_value
+
+		annotation SummarizationSetBy = User
+
+	column metric_unit
+		dataType: string
+		lineageTag: d74c3765-dbc3-4e60-a040-6cc7977b9021
+		summarizeBy: none
+		sourceColumn: metric_unit
+
+		annotation SummarizationSetBy = Automatic
+
+	column execution_time_s
+		dataType: double
+		formatString: 0.00
+		lineageTag: f826c0bf-ea45-4c29-96de-949d52b2a47a
+		summarizeBy: average
+		sourceColumn: execution_time_s
+
+		annotation SummarizationSetBy = User
+
+	column failure_path
+		dataType: string
+		lineageTag: 7eb74448-e8d9-4192-960d-98dd45b6904f
+		summarizeBy: none
+		sourceColumn: failure_path
+
+		annotation SummarizationSetBy = Automatic
+
+	column error_message
+		dataType: string
+		lineageTag: d87c1712-e87a-4f0e-adba-4bc1a1f248a9
+		summarizeBy: none
+		sourceColumn: error_message
+
+		annotation SummarizationSetBy = Automatic
+
+	column executed_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: 52078b46-5bbc-48eb-adab-c7d758a283a7
+		summarizeBy: none
+		sourceColumn: executed_at
+
+		variation Variation
+			isDefault
+			relationship: 53fb4ab4-d22c-4d09-a19f-780e0ed1e512
+			defaultHierarchy: LocalDateTable_cab7f44a-9b9d-48af-8dcc-5e79a7b2be09.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column executed_date
+		dataType: dateTime
+		formatString: yyyy-mm-dd
+		lineageTag: a92ebf5b-af5d-4d43-af3f-639cc7b92a1b
+		summarizeBy: none
+		sourceColumn: executed_date
+
+		variation Variation
+			isDefault
+			relationship: 0de5c13d-b27f-44d4-812d-e3704a0b589a
+			defaultHierarchy: LocalDateTable_58b6b066-0626-4387-af03-640aa57eb273.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column is_latest_invocation
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: bd1795a5-3353-4ccd-bc97-13759c618ac8
+		summarizeBy: none
+		sourceColumn: is_latest_invocation
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_latest_rule_eval
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 1a97e5bd-ac51-4d4d-821c-eb11458e17ca
+		summarizeBy: none
+		sourceColumn: is_latest_rule_eval
+
+		annotation SummarizationSetBy = Automatic
+
+	partition metadata_data_quality_results = m
+		mode: import
+		source =
+				let
+					Sql = "WITH latest_inv AS (SELECT invocation_id FROM metadata.data_quality_results ORDER BY executed_at DESC, result_id DESC LIMIT 1) " & "SELECT r.result_id, r.invocation_id::text AS invocation_id, r.airflow_run_id, r.test_unique_id, " & "r.model_name, r.target_layer, r.rule_id, r.rule_version, r.test_name, r.test_type, " & "COALESCE(NULLIF(TRIM(r.dimension), ''), 'Unspecified') AS dimension, " & "r.severity, r.status, r.evaluated_rows, r.failure_count, r.metric_name, " & "r.actual_value::double precision AS actual_value, r.comparison_operator, " & "r.threshold_value::double precision AS threshold_value, r.metric_unit, r.execution_time_s, " & "r.failure_path, r.error_message, r.executed_at, " & "(r.executed_at AT TIME ZONE 'UTC')::date AS executed_date, " & "(r.invocation_id = (SELECT invocation_id FROM latest_inv)) AS is_latest_invocation, " & "(ROW_NUMBER() OVER (PARTITION BY r.model_name, r.rule_id ORDER BY r.executed_at DESC, r.result_id DESC) = 1) AS is_latest_rule_eval " & "FROM metadata.data_quality_results r",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"result_id", Int64.Type}, {"invocation_id", type text}, {"airflow_run_id", type text}, {"test_unique_id", type text}, {"model_name", type text}, {"target_layer", type text}, {"rule_id", type text}, {"rule_version", type text}, {"test_name", type text}, {"test_type", type text}, {"dimension", type text}, {"severity", type text}, {"status", type text}, {"evaluated_rows", Int64.Type}, {"failure_count", Int64.Type}, {"metric_name", type text}, {"actual_value", type number}, {"comparison_operator", type text}, {"threshold_value", type number}, {"metric_unit", type text}, {"execution_time_s", type number}, {"failure_path", type text}, {"error_message", type text}, {"executed_at", type datetimezone}, {"executed_date", type date}, {"is_latest_invocation", type logical}, {"is_latest_rule_eval", type logical}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

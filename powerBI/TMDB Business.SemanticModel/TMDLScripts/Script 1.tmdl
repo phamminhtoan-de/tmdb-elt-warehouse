@@ -1,0 +1,1559 @@
+createOrReplace
+
+	table _Measures
+
+		measure 'Active Movies' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 01_Core_Catalog
+
+		measure 'Released Movies' = ```
+				CALCULATE (
+					[Active Movies],
+					KEEPFILTERS ( dim_movie[status] = "Released" )
+				)
+				```
+			formatString: #,0
+			displayFolder: 01_Core_Catalog
+
+		measure 'Movies (All Statuses)' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 01_Core_Catalog
+
+		measure 'Movies with Complete Financials' = ```
+				VAR _MinBudget = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 )
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+							fct_movie_daily_snapshot[budget] >= _MinBudget,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 01_Core_Catalog
+
+		measure 'Financial Completeness %' = DIVIDE ( [Movies with Complete Financials], [Active Movies] )
+			formatString: 0.0%
+			displayFolder: 01_Core_Catalog
+
+		measure 'Active TV Series' = ```
+				CALCULATE (
+					DISTINCTCOUNT ( fct_tv_daily_snapshot[tv_key] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: #,0
+			displayFolder: 01_Core_Catalog
+
+		measure 'Total Budget (Complete)' = ```
+				VAR _MinBudget = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 )
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[budget] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[budget] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[budget] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUM ( fct_movie_daily_snapshot[budget] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+							fct_movie_daily_snapshot[budget] >= _MinBudget,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Total Revenue (Complete)' = ```
+				VAR _MinBudget = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 )
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUM ( fct_movie_daily_snapshot[revenue] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+							fct_movie_daily_snapshot[budget] >= _MinBudget,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Total Profit (Complete)' = ```
+				VAR _Rev = [Total Revenue (Complete)]
+				VAR _Bud = [Total Budget (Complete)]
+				RETURN
+					IF ( NOT ISBLANK ( _Rev ) && NOT ISBLANK ( _Bud ), _Rev - _Bud )
+				```
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Gross Revenue (All Reported)' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[revenue] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[revenue] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[revenue] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[revenue] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUM ( fct_movie_daily_snapshot[revenue] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							NOT ISBLANK ( fct_movie_daily_snapshot[revenue] ),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Portfolio ROI %' = DIVIDE ( [Total Profit (Complete)], [Total Budget (Complete)] )
+			formatString: 0.0%;-0.0%;0.0%
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Median ROI %' = ```
+				VAR _MinBudget = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 )
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								MEDIANX ( fct_movie_daily_snapshot, DIVIDE ( fct_movie_daily_snapshot[revenue] - fct_movie_daily_snapshot[budget], fct_movie_daily_snapshot[budget] ) ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[budget] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								MEDIANX ( fct_movie_daily_snapshot, DIVIDE ( fct_movie_daily_snapshot[revenue] - fct_movie_daily_snapshot[budget], fct_movie_daily_snapshot[budget] ) ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[budget] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								MEDIANX ( fct_movie_daily_snapshot, DIVIDE ( fct_movie_daily_snapshot[revenue] - fct_movie_daily_snapshot[budget], fct_movie_daily_snapshot[budget] ) ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[budget] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							MEDIANX ( fct_movie_daily_snapshot, DIVIDE ( fct_movie_daily_snapshot[revenue] - fct_movie_daily_snapshot[budget], fct_movie_daily_snapshot[budget] ) ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+							fct_movie_daily_snapshot[budget] >= _MinBudget,
+							fct_movie_daily_snapshot[budget] > 0,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: 0.0%;-0.0%;0.0%
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Profitable Movies' = ```
+				VAR _MinBudget = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 )
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[revenue] > fct_movie_daily_snapshot[budget],
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[revenue] > fct_movie_daily_snapshot[budget],
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+								fct_movie_daily_snapshot[budget] >= _MinBudget,
+								fct_movie_daily_snapshot[revenue] > fct_movie_daily_snapshot[budget],
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[has_complete_financials] = TRUE (),
+							fct_movie_daily_snapshot[budget] >= _MinBudget,
+							fct_movie_daily_snapshot[revenue] > fct_movie_daily_snapshot[budget],
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Profitable Movies %' = DIVIDE ( [Profitable Movies], [Movies with Complete Financials] )
+			formatString: 0.0%
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Avg Budget per Film' = DIVIDE ( [Total Budget (Complete)], [Movies with Complete Financials] )
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Avg Revenue per Film' = DIVIDE ( [Total Revenue (Complete)], [Movies with Complete Financials] )
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Avg Profit per Film' = DIVIDE ( [Total Profit (Complete)], [Movies with Complete Financials] )
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Break-Even Line (0%)' = 0
+			formatString: 0.0%
+			displayFolder: 02_BoxOffice_Finance
+
+		measure 'Total Votes' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUM ( fct_movie_daily_snapshot[vote_count] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Simple Avg Rating' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							AVERAGE ( fct_movie_daily_snapshot[vote_average] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+							fct_movie_daily_snapshot[vote_count] > 0,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: 0.00
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Vote-Weighted Avg Rating' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				VAR _WeightedSum =
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUMX ( fct_movie_daily_snapshot, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUMX ( fct_movie_daily_snapshot, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUMX ( fct_movie_daily_snapshot, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUMX ( fct_movie_daily_snapshot, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+							fct_movie_daily_snapshot[vote_count] > 0,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				VAR _VotesSum =
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								SUM ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								fct_movie_daily_snapshot[vote_count] > 0,
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							SUM ( fct_movie_daily_snapshot[vote_count] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+							fct_movie_daily_snapshot[vote_count] > 0,
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				RETURN
+					DIVIDE ( _WeightedSum, _VotesSum )
+				```
+			formatString: 0.00
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Min Vote Threshold (m)' = SELECTEDVALUE ( Param_Min_Vote_Count[Min Vote Count], 100 )
+			formatString: #,0
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Global Prior Mean (C)' = ```
+				VAR _Rows =
+					CALCULATETABLE (
+						fct_movie_daily_snapshot,
+						ALL ( dim_movie ),
+						ALL ( dim_genre ),
+						ALL ( dim_person ),
+						ALL ( bridge_movie_genre ),
+						ALL ( bridge_movie_cast ),
+						ALL ( dim_release_date ),
+						fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+						NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+						fct_movie_daily_snapshot[vote_count] > 0,
+						dim_movie[is_active] = TRUE (),
+						dim_movie[status] = "Released"
+					)
+				RETURN
+					DIVIDE (
+						SUMX ( _Rows, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+						SUMX ( _Rows, fct_movie_daily_snapshot[vote_count] )
+					)
+				```
+			formatString: 0.00
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Bayesian Weighted Rating' = ```
+				VAR _v = [Total Votes]
+				VAR _R = [Vote-Weighted Avg Rating]
+				VAR _m = [Min Vote Threshold (m)]
+				VAR _C = [Global Prior Mean (C)]
+				RETURN
+					IF ( _v > 0 && NOT ISBLANK ( _R ), DIVIDE ( _v, _v + _m ) * _R + DIVIDE ( _m, _v + _m ) * _C )
+				```
+			formatString: 0.00
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Qualified Movies' = ```
+				VAR _m = [Min Vote Threshold (m)]
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[vote_count] >= _m,
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[vote_count] >= _m,
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								fct_movie_daily_snapshot[vote_count] >= _m,
+								NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							fct_movie_daily_snapshot[vote_count] >= _m,
+							NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] ),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Median Vote Count' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								MEDIAN ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								MEDIAN ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								MEDIAN ( fct_movie_daily_snapshot[vote_count] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							MEDIAN ( fct_movie_daily_snapshot[vote_count] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Avg Popularity' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[popularity] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[popularity] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[popularity] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							AVERAGE ( fct_movie_daily_snapshot[popularity] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: #,0.0
+			displayFolder: 03_Rating_Popularity
+
+		measure 'Avg Runtime (Min)' = ```
+				VAR _HasGenre = ISFILTERED ( dim_genre )
+				VAR _HasCast =
+					ISFILTERED ( dim_person )
+						|| ISFILTERED ( bridge_movie_cast[cast_billing_tier] )
+						|| ISFILTERED ( bridge_movie_cast[is_top5_cast] )
+						|| ISFILTERED ( bridge_movie_cast[cast_order] )
+				VAR _GenreKeys = VALUES ( bridge_movie_genre[movie_key] )
+				VAR _CastKeys = VALUES ( bridge_movie_cast[movie_key] )
+				RETURN
+					SWITCH (
+						TRUE (),
+						_HasGenre && _HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[runtime_minutes] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[runtime_minutes] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) ),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						_HasGenre,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[runtime_minutes] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[runtime_minutes] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _GenreKeys, dim_movie[movie_key] ) )
+							),
+						_HasCast,
+							CALCULATE (
+								AVERAGE ( fct_movie_daily_snapshot[runtime_minutes] ),
+								fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+								NOT ISBLANK ( fct_movie_daily_snapshot[runtime_minutes] ),
+								dim_movie[is_active] = TRUE (),
+								KEEPFILTERS ( TREATAS ( _CastKeys, dim_movie[movie_key] ) )
+							),
+						CALCULATE (
+							AVERAGE ( fct_movie_daily_snapshot[runtime_minutes] ),
+							fct_movie_daily_snapshot[is_latest_snapshot] = TRUE (),
+							NOT ISBLANK ( fct_movie_daily_snapshot[runtime_minutes] ),
+							dim_movie[is_active] = TRUE ()
+						)
+					)
+				```
+			formatString: 0.0 "min"
+			displayFolder: 03_Rating_Popularity
+
+		measure 'In-Production TV Series' = ```
+				CALCULATE (
+					DISTINCTCOUNT ( fct_tv_daily_snapshot[tv_key] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE (),
+					dim_tv[in_production] = TRUE ()
+				)
+				```
+			formatString: #,0
+			displayFolder: 04_TV_Analytics
+
+		measure 'In-Production %' = DIVIDE ( [In-Production TV Series], [Active TV Series] )
+			formatString: 0.0%
+			displayFolder: 04_TV_Analytics
+
+		measure 'Avg Seasons' = ```
+				CALCULATE (
+					AVERAGE ( fct_tv_daily_snapshot[number_of_seasons] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: 0.0
+			displayFolder: 04_TV_Analytics
+
+		measure 'Avg Episodes' = ```
+				CALCULATE (
+					AVERAGE ( fct_tv_daily_snapshot[number_of_episodes] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: 0.0
+			displayFolder: 04_TV_Analytics
+
+		measure 'Avg Episodes per Season' = ```
+				CALCULATE (
+					AVERAGE ( fct_tv_daily_snapshot[avg_episodes_per_season] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: 0.0
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Total Votes' = ```
+				CALCULATE (
+					SUM ( fct_tv_daily_snapshot[vote_count] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: #,0
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Vote-Weighted Avg Rating' = ```
+				VAR _Rows =
+					CALCULATETABLE (
+						fct_tv_daily_snapshot,
+						fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+						NOT ISBLANK ( fct_tv_daily_snapshot[vote_average] ),
+						fct_tv_daily_snapshot[vote_count] > 0,
+						dim_tv[is_active] = TRUE ()
+					)
+				RETURN
+					DIVIDE (
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_average] * fct_tv_daily_snapshot[vote_count] ),
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_count] )
+					)
+				```
+			formatString: 0.00
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Global Prior Mean (C)' = ```
+				VAR _Rows =
+					CALCULATETABLE (
+						fct_tv_daily_snapshot,
+						ALL ( dim_tv ),
+						ALL ( dim_release_date ),
+						fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+						NOT ISBLANK ( fct_tv_daily_snapshot[vote_average] ),
+						fct_tv_daily_snapshot[vote_count] > 0,
+						dim_tv[is_active] = TRUE ()
+					)
+				RETURN
+					DIVIDE (
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_average] * fct_tv_daily_snapshot[vote_count] ),
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_count] )
+					)
+				```
+			formatString: 0.00
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Bayesian Weighted Rating' = ```
+				VAR _v = [TV Total Votes]
+				VAR _R = [TV Vote-Weighted Avg Rating]
+				VAR _m = [Min Vote Threshold (m)]
+				VAR _C = [TV Global Prior Mean (C)]
+				RETURN
+					IF ( _v > 0 && NOT ISBLANK ( _R ), DIVIDE ( _v, _v + _m ) * _R + DIVIDE ( _m, _v + _m ) * _C )
+				```
+			formatString: 0.00
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Qualified Series' = ```
+				VAR _m = [Min Vote Threshold (m)]
+				RETURN
+					CALCULATE (
+						DISTINCTCOUNT ( fct_tv_daily_snapshot[tv_key] ),
+						fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+						fct_tv_daily_snapshot[vote_count] >= _m,
+						NOT ISBLANK ( fct_tv_daily_snapshot[vote_average] ),
+						dim_tv[is_active] = TRUE ()
+					)
+				```
+			formatString: #,0
+			displayFolder: 04_TV_Analytics
+
+		measure 'TV Avg Popularity' = ```
+				CALCULATE (
+					AVERAGE ( fct_tv_daily_snapshot[popularity] ),
+					fct_tv_daily_snapshot[is_latest_snapshot] = TRUE (),
+					dim_tv[is_active] = TRUE ()
+				)
+				```
+			formatString: #,0.0
+			displayFolder: 04_TV_Analytics
+
+		measure 'Credited Talent' = ```
+				VAR _ActiveMovieKeys = CALCULATETABLE ( VALUES ( dim_movie[movie_key] ), dim_movie[is_active] = TRUE () )
+				RETURN
+					CALCULATE (
+						DISTINCTCOUNT ( bridge_movie_cast[person_key] ),
+						KEEPFILTERS ( TREATAS ( _ActiveMovieKeys, bridge_movie_cast[movie_key] ) )
+					)
+				```
+			formatString: #,0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Top-5 Lead Credits' = ```
+				VAR _ActiveMovieKeys = CALCULATETABLE ( VALUES ( dim_movie[movie_key] ), dim_movie[is_active] = TRUE () )
+				RETURN
+					CALCULATE (
+						COUNTROWS ( bridge_movie_cast ),
+						bridge_movie_cast[is_top5_cast] = TRUE (),
+						KEEPFILTERS ( TREATAS ( _ActiveMovieKeys, bridge_movie_cast[movie_key] ) )
+					)
+				```
+			formatString: #,0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Qualified Films' = [Qualified Movies]
+			formatString: #,0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Qualified Bankable Actors' = ```
+				COUNTROWS (
+					FILTER (
+						VALUES ( dim_person[person_key] ),
+						[Actor Qualified Films] >= 3
+					)
+				)
+				```
+			formatString: #,0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Career Revenue' = [Total Revenue (Complete)]
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Career Budget' = [Total Budget (Complete)]
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Career Profit' = [Total Profit (Complete)]
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Portfolio ROI %' = [Portfolio ROI %]
+			formatString: 0.0%;-0.0%;0.0%
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Bayesian Rating' = [Bayesian Weighted Rating]
+			formatString: 0.00
+			displayFolder: 05_Cast_Talent
+
+		measure 'Actor Avg Popularity' = [Avg Popularity]
+			formatString: #,0.0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Inferred Profiles Count' = ```
+				VAR _ActiveMovieKeys = CALCULATETABLE ( VALUES ( dim_movie[movie_key] ), dim_movie[is_active] = TRUE () )
+				RETURN
+					CALCULATE (
+						DISTINCTCOUNT ( bridge_movie_cast[person_key] ),
+						dim_person[is_inferred_member] = TRUE (),
+						KEEPFILTERS ( TREATAS ( _ActiveMovieKeys, bridge_movie_cast[movie_key] ) )
+					)
+				```
+			formatString: #,0
+			displayFolder: 05_Cast_Talent
+
+		measure 'Inferred Profiles %' = DIVIDE ( [Inferred Profiles Count], [Credited Talent] )
+			formatString: 0.0%
+			displayFolder: 05_Cast_Talent
+
+		measure 'Snapshot Popularity' = AVERAGE ( fct_movie_daily_snapshot[popularity] )
+			formatString: #,0.0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Snapshot Vote Count' = SUM ( fct_movie_daily_snapshot[vote_count] )
+			formatString: #,0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Snapshot Vote Average' = ```
+				VAR _Rows =
+					FILTER (
+						fct_movie_daily_snapshot,
+						NOT ISBLANK ( fct_movie_daily_snapshot[vote_average] )
+							&& fct_movie_daily_snapshot[vote_count] > 0
+					)
+				RETURN
+					DIVIDE (
+						SUMX ( _Rows, fct_movie_daily_snapshot[vote_average] * fct_movie_daily_snapshot[vote_count] ),
+						SUMX ( _Rows, fct_movie_daily_snapshot[vote_count] )
+					)
+				```
+			formatString: 0.00
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Snapshot Revenue' = SUM ( fct_movie_daily_snapshot[revenue] )
+			formatString: \$#,0;(\$#,0);\$0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Tracked Snapshot Days' = DISTINCTCOUNT ( fct_movie_daily_snapshot[snapshot_date_key] )
+			formatString: #,0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Movies Observed (Snapshot)' = DISTINCTCOUNT ( fct_movie_daily_snapshot[movie_key] )
+			formatString: #,0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'First Snapshot Date (Window)' = ```
+				VAR _MinKey = MIN ( fct_movie_daily_snapshot[snapshot_date_key] )
+				RETURN
+					IF ( NOT ISBLANK ( _MinKey ), DATE ( INT ( _MinKey / 10000 ), MOD ( INT ( _MinKey / 100 ), 100 ), MOD ( _MinKey, 100 ) ) )
+				```
+			formatString: yyyy-mm-dd
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Latest Snapshot Date (Window)' = ```
+				VAR _MaxKey = MAX ( fct_movie_daily_snapshot[snapshot_date_key] )
+				RETURN
+					IF ( NOT ISBLANK ( _MaxKey ), DATE ( INT ( _MaxKey / 10000 ), MOD ( INT ( _MaxKey / 100 ), 100 ), MOD ( _MaxKey, 100 ) ) )
+				```
+			formatString: yyyy-mm-dd
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Vote Growth (Window)' = ```
+				SUMX (
+					VALUES ( fct_movie_daily_snapshot[movie_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( MAX ( fct_movie_daily_snapshot[vote_count] ), fct_movie_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( MAX ( fct_movie_daily_snapshot[vote_count] ), fct_movie_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +#,0;-#,0;0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Popularity Delta (Window)' = ```
+				AVERAGEX (
+					VALUES ( fct_movie_daily_snapshot[movie_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( AVERAGE ( fct_movie_daily_snapshot[popularity] ), fct_movie_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( AVERAGE ( fct_movie_daily_snapshot[popularity] ), fct_movie_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +0.00;-0.00;0.00
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Rating Delta (Window)' = ```
+				AVERAGEX (
+					VALUES ( fct_movie_daily_snapshot[movie_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( AVERAGE ( fct_movie_daily_snapshot[vote_average] ), fct_movie_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( AVERAGE ( fct_movie_daily_snapshot[vote_average] ), fct_movie_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +0.00;-0.00;0.00
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Revenue Delta (Window)' = ```
+				SUMX (
+					VALUES ( fct_movie_daily_snapshot[movie_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_movie_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( MAX ( fct_movie_daily_snapshot[revenue] ), fct_movie_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( MAX ( fct_movie_daily_snapshot[revenue] ), fct_movie_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +\$#,0;-\$#,0;\$0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'TV Snapshot Popularity' = AVERAGE ( fct_tv_daily_snapshot[popularity] )
+			formatString: #,0.0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'TV Snapshot Vote Count' = SUM ( fct_tv_daily_snapshot[vote_count] )
+			formatString: #,0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'TV Snapshot Vote Average' = ```
+				VAR _Rows =
+					FILTER (
+						fct_tv_daily_snapshot,
+						NOT ISBLANK ( fct_tv_daily_snapshot[vote_average] )
+							&& fct_tv_daily_snapshot[vote_count] > 0
+					)
+				RETURN
+					DIVIDE (
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_average] * fct_tv_daily_snapshot[vote_count] ),
+						SUMX ( _Rows, fct_tv_daily_snapshot[vote_count] )
+					)
+				```
+			formatString: 0.00
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'TV Vote Growth (Window)' = ```
+				SUMX (
+					VALUES ( fct_tv_daily_snapshot[tv_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_tv_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_tv_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( MAX ( fct_tv_daily_snapshot[vote_count] ), fct_tv_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( MAX ( fct_tv_daily_snapshot[vote_count] ), fct_tv_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +#,0;-#,0;0
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'TV Popularity Delta (Window)' = ```
+				AVERAGEX (
+					VALUES ( fct_tv_daily_snapshot[tv_key] ),
+					VAR _MinD = CALCULATE ( MIN ( fct_tv_daily_snapshot[snapshot_date_key] ) )
+					VAR _MaxD = CALCULATE ( MAX ( fct_tv_daily_snapshot[snapshot_date_key] ) )
+					VAR _FirstVal = CALCULATE ( AVERAGE ( fct_tv_daily_snapshot[popularity] ), fct_tv_daily_snapshot[snapshot_date_key] = _MinD )
+					VAR _LastVal = CALCULATE ( AVERAGE ( fct_tv_daily_snapshot[popularity] ), fct_tv_daily_snapshot[snapshot_date_key] = _MaxD )
+					RETURN
+						IF ( _MaxD > _MinD && NOT ISBLANK ( _FirstVal ) && NOT ISBLANK ( _LastVal ), _LastVal - _FirstVal )
+				)
+				```
+			formatString: +0.00;-0.00;0.00
+			displayFolder: 06_Snapshot_Trends
+
+		measure 'Latest DQ Invocation ID' = ```
+				CALCULATE (
+					SELECTEDVALUE ( metadata_data_quality_results[invocation_id] ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE ()
+				)
+				```
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Latest DQ Run Time' = ```
+				CALCULATE (
+					MAX ( metadata_data_quality_results[executed_at] ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE ()
+				)
+				```
+			formatString: yyyy-mm-dd hh:nn
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Rules Evaluated (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE ()
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Passed Rules (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE (),
+					metadata_data_quality_results[status] = "PASS"
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Failed Rules (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE (),
+					metadata_data_quality_results[status] IN { "FAIL", "ERROR" }
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Warned Rules (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE (),
+					metadata_data_quality_results[status] = "WARN"
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Skipped Rules (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE (),
+					metadata_data_quality_results[status] = "SKIPPED"
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Pass Rate % (Latest)' = DIVIDE ( [DQ Passed Rules (Latest)], [DQ Rules Evaluated (Latest)] )
+			formatString: 0.0%
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Quarantined Rules Count (Latest)' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_data_quality_results ),
+					metadata_data_quality_results[is_latest_invocation] = TRUE (),
+					NOT ISBLANK ( metadata_data_quality_results[failure_path] )
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Sample Failure Rows (Selected)' = COUNTROWS ( metadata_data_quality_failures )
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Total Batches' = COUNTROWS ( metadata_batch_log )
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Successful Batches' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_batch_log ),
+					metadata_batch_log[status] = "SUCCESS"
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Failed or Stopped Batches' = ```
+				CALCULATE (
+					COUNTROWS ( metadata_batch_log ),
+					metadata_batch_log[status] IN { "FAILED", "STOPPED" }
+				)
+				```
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Batch Success Rate %' = DIVIDE ( [Successful Batches], [Total Batches] )
+			formatString: 0.0%
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Total Records Loaded' = SUM ( metadata_batch_log[total_records] )
+			formatString: #,0
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Avg Batch Duration (s)' = AVERAGE ( metadata_batch_log[duration_seconds] )
+			formatString: 0.0 "s"
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Latest Warehouse Sync' = ```
+				COALESCE (
+					MAX ( fct_movie_daily_snapshot[snapshot_loaded_at] ),
+					MAX ( metadata_batch_log[finished_at] )
+				)
+				```
+			formatString: yyyy-mm-dd hh:nn
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Trust Status' = ```
+				VAR _Total = [DQ Rules Evaluated (Latest)]
+				VAR _Fail = [DQ Failed Rules (Latest)]
+				VAR _Warn = [DQ Warned Rules (Latest)]
+				RETURN
+					SWITCH (
+						TRUE (),
+						ISBLANK ( _Total ) || _Total = 0, "NO DQ RUNS",
+						_Fail > 0, "ACTION NEEDED",
+						_Warn > 0, "PASS WITH WARN",
+						"TRUSTED"
+					)
+				```
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'DQ Trust Status Color' = ```
+				SWITCH (
+					[DQ Trust Status],
+					"TRUSTED", "#10B981",
+					"PASS WITH WARN", "#F59E0B",
+					"ACTION NEEDED", "#EF4444",
+					"#64748B"
+				)
+				```
+			displayFolder: 07_Data_Quality_Ops
+
+		measure 'Min Budget Filter Active' = SELECTEDVALUE ( Param_Min_Budget_Flag[Min Budget USD], 1000000 ) > 0
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Selected Min Budget Label' = SELECTEDVALUE ( Param_Min_Budget_Flag[Budget Filter Label], "Studio Threshold (>= $1M)" )
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Non-Additive Genre Footnote' = "Note: Genre totals are non-additive across rows because movies may belong to multiple genres. Grand Total is deduplicated."
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Active Filter Subtitle' = ```
+				VAR _YearMin = MIN ( dim_release_date[year] )
+				VAR _YearMax = MAX ( dim_release_date[year] )
+				VAR _Years = IF ( ISFILTERED ( dim_release_date ), _YearMin & "–" & _YearMax, "All Years" )
+				VAR _m = [Min Vote Threshold (m)]
+				VAR _Bud = IF ( [Min Budget Filter Active], "Budget ≥ $1M", "All Budgets" )
+				RETURN
+					"Scope: " & _Years & "  |  Min Votes: " & FORMAT ( _m, "#,0" ) & "  |  " & _Bud
+				```
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Studio ROI Status Color' = ```
+				VAR _ROI = [Portfolio ROI %]
+				RETURN
+					SWITCH (
+						TRUE (),
+						ISBLANK ( _ROI ), "#64748B",
+						_ROI >= 0.5, "#10B981",
+						_ROI >= 0, "#01B4E4",
+						"#EF4444"
+					)
+				```
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Selected Movie Title' = SELECTEDVALUE ( dim_movie[title], "Select a Movie" )
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Selected Talent Name' = SELECTEDVALUE ( dim_person[name], "Select Talent" )
+			displayFolder: 08_Parameters_and_UI
+
+		measure 'Selected Talent Inferred Flag' = ```
+				VAR _Status = SELECTEDVALUE ( dim_person[profile_status], "Mixed" )
+				RETURN
+					SWITCH (
+						_Status,
+						"Inferred Member", "Inferred Member (Partial Profile)",
+						"Full Profile", "Full TMDB Profile",
+						_Status
+					)
+				```
+			displayFolder: 08_Parameters_and_UI
+
+		column _Placeholder
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: _Placeholder
+
+			annotation SummarizationSetBy = Automatic
+
+		partition _Measures = m
+			mode: import
+			source =
+					let
+						Source = #table(type table [_Placeholder = text], {})
+					in
+						Source
+
+		annotation PBI_ResultType = Table
+
+	table FP_Finance_Metric
+
+		column FP_Finance_Metric
+			dataType: string
+			summarizeBy: none
+			sourceColumn: [Value1]
+			sortByColumn: 'FP_Finance_Metric Order'
+
+			relatedColumnDetails
+				groupByColumn: 'FP_Finance_Metric Fields'
+
+			annotation SummarizationSetBy = Automatic
+
+		column 'FP_Finance_Metric Fields'
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: [Value2]
+			sortByColumn: 'FP_Finance_Metric Order'
+
+			extendedProperty ParameterMetadata = {"version":3,"kind":2}
+
+			annotation SummarizationSetBy = Automatic
+
+		column 'FP_Finance_Metric Order'
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: [Value3]
+
+			annotation SummarizationSetBy = User
+
+		partition FP_Finance_Metric = calculated
+			mode: import
+			source = ```
+					{
+						( "Total Revenue (Complete)", NAMEOF ( '_Measures'[Total Revenue (Complete)] ), 0 ),
+						( "Total Profit (Complete)", NAMEOF ( '_Measures'[Total Profit (Complete)] ), 1 ),
+						( "Portfolio ROI %", NAMEOF ( '_Measures'[Portfolio ROI %] ), 2 ),
+						( "Median ROI %", NAMEOF ( '_Measures'[Median ROI %] ), 3 ),
+						( "Profitable Movies %", NAMEOF ( '_Measures'[Profitable Movies %] ), 4 )
+					}
+					```
+
+	table FP_Quality_Metric
+
+		column FP_Quality_Metric
+			dataType: string
+			summarizeBy: none
+			sourceColumn: [Value1]
+			sortByColumn: 'FP_Quality_Metric Order'
+
+			relatedColumnDetails
+				groupByColumn: 'FP_Quality_Metric Fields'
+
+			annotation SummarizationSetBy = Automatic
+
+		column 'FP_Quality_Metric Fields'
+			dataType: string
+			isHidden
+			summarizeBy: none
+			sourceColumn: [Value2]
+			sortByColumn: 'FP_Quality_Metric Order'
+
+			extendedProperty ParameterMetadata = {"version":3,"kind":2}
+
+			annotation SummarizationSetBy = Automatic
+
+		column 'FP_Quality_Metric Order'
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: [Value3]
+
+			annotation SummarizationSetBy = User
+
+		partition FP_Quality_Metric = calculated
+			mode: import
+			source = ```
+					{
+						( "Bayesian Weighted Rating", NAMEOF ( '_Measures'[Bayesian Weighted Rating] ), 0 ),
+						( "Vote-Weighted Avg Rating", NAMEOF ( '_Measures'[Vote-Weighted Avg Rating] ), 1 ),
+						( "Avg Popularity", NAMEOF ( '_Measures'[Avg Popularity] ), 2 ),
+						( "Total Votes", NAMEOF ( '_Measures'[Total Votes] ), 3 )
+					}
+					```

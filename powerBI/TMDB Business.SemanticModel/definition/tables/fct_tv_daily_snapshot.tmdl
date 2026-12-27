@@ -1,0 +1,141 @@
+table fct_tv_daily_snapshot
+	lineageTag: e3e085de-584a-4fcf-b225-6f49c7cb42ac
+
+	column tv_key
+		dataType: string
+		isHidden
+		lineageTag: 84badad5-70b3-40d0-b909-cd2d37706811
+		summarizeBy: none
+		sourceColumn: tv_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column snapshot_date_key
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 763db86c-4cd8-4a79-8e1b-0895a6b1353f
+		summarizeBy: none
+		sourceColumn: snapshot_date_key
+
+		annotation SummarizationSetBy = User
+
+	column first_air_date_key
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: c1ac1a7c-1d64-4801-a680-7f50e761ce26
+		summarizeBy: none
+		sourceColumn: first_air_date_key
+
+		annotation SummarizationSetBy = User
+
+	column number_of_seasons
+		dataType: int64
+		formatString: #,0
+		lineageTag: e0ea6bc9-976e-441e-b36c-e8e27ef1e6d7
+		summarizeBy: average
+		sourceColumn: number_of_seasons
+
+		annotation SummarizationSetBy = User
+
+	column number_of_episodes
+		dataType: int64
+		formatString: #,0
+		lineageTag: 03ef0f3e-adf6-4a14-8eec-e57094a75fae
+		summarizeBy: average
+		sourceColumn: number_of_episodes
+
+		annotation SummarizationSetBy = User
+
+	column avg_episodes_per_season
+		dataType: double
+		formatString: 0.0
+		lineageTag: eeffd6db-9ff9-42c5-928f-6361cbcccda3
+		summarizeBy: average
+		sourceColumn: avg_episodes_per_season
+
+		annotation SummarizationSetBy = User
+
+	column popularity
+		dataType: double
+		formatString: #,0.00
+		lineageTag: 1a730423-c360-400f-902d-b45af3c36744
+		summarizeBy: average
+		sourceColumn: popularity
+
+		annotation SummarizationSetBy = User
+
+	column vote_average
+		dataType: double
+		formatString: 0.00
+		lineageTag: 6db70ea1-43bd-40e4-9afd-885cb02d6ac9
+		summarizeBy: average
+		sourceColumn: vote_average
+
+		annotation SummarizationSetBy = User
+
+	column vote_count
+		dataType: int64
+		formatString: #,0
+		lineageTag: f2c36a21-0023-4799-aeed-c76160303027
+		summarizeBy: sum
+		sourceColumn: vote_count
+
+		annotation SummarizationSetBy = User
+
+	column snapshot_loaded_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: caa4b516-e666-42c3-a7a3-f187033a4c59
+		summarizeBy: none
+		sourceColumn: snapshot_loaded_at
+
+		variation Variation
+			isDefault
+			relationship: 05588121-ea89-4a87-ada0-b637c4a2980a
+			defaultHierarchy: LocalDateTable_4e35cf61-104e-4db2-8091-094705c769d5.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_latest_snapshot
+		dataType: boolean
+		isHidden
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 03e88d37-1843-4243-b687-a306741c981b
+		summarizeBy: none
+		sourceColumn: is_latest_snapshot
+
+		annotation SummarizationSetBy = Automatic
+
+	column season_bucket
+		dataType: string
+		lineageTag: 9bd7d0ba-d48c-4d0d-8a53-a1ff0502536c
+		summarizeBy: none
+		sourceColumn: season_bucket
+		sortByColumn: season_bucket_sort
+
+		annotation SummarizationSetBy = Automatic
+
+	column season_bucket_sort
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 6a60af51-d8e1-4f5d-835e-9c735079bcfb
+		summarizeBy: none
+		sourceColumn: season_bucket_sort
+
+		annotation SummarizationSetBy = User
+
+	partition fct_tv_daily_snapshot = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT tv_key, snapshot_date_key, first_air_date_key, " & "number_of_seasons, number_of_episodes, " & "(number_of_episodes::numeric / NULLIF(number_of_seasons, 0))::double precision AS avg_episodes_per_season, " & "popularity::double precision AS popularity, " & "vote_average::double precision AS vote_average, " & "vote_count, snapshot_loaded_at, " & "(ROW_NUMBER() OVER (PARTITION BY tv_key ORDER BY snapshot_date_key DESC, snapshot_loaded_at DESC) = 1) AS is_latest_snapshot, " & "CASE WHEN number_of_seasons IS NULL OR number_of_seasons <= 0 THEN 'Unknown' WHEN number_of_seasons = 1 THEN 'Limited (1 Season)' WHEN number_of_seasons <= 3 THEN 'Short Run (2-3 Seasons)' WHEN number_of_seasons <= 6 THEN 'Established (4-6 Seasons)' ELSE 'Long-Running (7+ Seasons)' END AS season_bucket, " & "CASE WHEN number_of_seasons IS NULL OR number_of_seasons <= 0 THEN 99 WHEN number_of_seasons = 1 THEN 1 WHEN number_of_seasons <= 3 THEN 2 WHEN number_of_seasons <= 6 THEN 3 ELSE 4 END AS season_bucket_sort " & "FROM gold_core.fct_tv_daily_snapshot",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"tv_key", type text}, {"snapshot_date_key", Int64.Type}, {"first_air_date_key", Int64.Type}, {"number_of_seasons", Int64.Type}, {"number_of_episodes", Int64.Type}, {"avg_episodes_per_season", type number}, {"popularity", type number}, {"vote_average", type number}, {"vote_count", Int64.Type}, {"snapshot_loaded_at", type datetimezone}, {"is_latest_snapshot", type logical}, {"season_bucket", type text}, {"season_bucket_sort", Int64.Type}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

@@ -1,0 +1,122 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.5.0/schema.json",
+  "themeCollection": {
+    "baseTheme": {
+      "name": "Fluent2-CY26SU12",
+      "reportVersionAtImport": {
+        "visual": "2.16.0",
+        "report": "3.5.0",
+        "page": "2.4.0"
+      },
+      "type": "SharedResources"
+    },
+    "customTheme": {
+      "name": "TMDB_Studio_Executive_(Light_M7702742770013085.json",
+      "reportVersionAtImport": {
+        "visual": "2.16.0",
+        "report": "3.5.0",
+        "page": "2.4.0"
+      },
+      "type": "RegisteredResources"
+    }
+  },
+  "objects": {
+    "section": [
+      {
+        "properties": {
+          "verticalAlignment": {
+            "expr": {
+              "Literal": {
+                "Value": "'Top'"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "outspacePane": [
+      {
+        "properties": {
+          "expanded": {
+            "expr": {
+              "Literal": {
+                "Value": "false"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "resourcePackages": [
+    {
+      "name": "SharedResources",
+      "type": "SharedResources",
+      "items": [
+        {
+          "name": "Fluent2-CY26SU12",
+          "path": "BaseThemes/Fluent2-CY26SU12.json",
+          "type": "BaseTheme"
+        }
+      ]
+    },
+    {
+      "name": "RegisteredResources",
+      "type": "RegisteredResources",
+      "items": [
+        {
+          "name": "studio62bf527bbf78bb588518.png",
+          "path": "studio62bf527bbf78bb588518.png",
+          "type": "Image"
+        },
+        {
+          "name": "studio977e463bdc397d116819.png",
+          "path": "studio977e463bdc397d116819.png",
+          "type": "Image"
+        },
+        {
+          "name": "studioa5528c61ece973e67bba.png",
+          "path": "studioa5528c61ece973e67bba.png",
+          "type": "Image"
+        },
+        {
+          "name": "studiob44874823e8307de65e6.png",
+          "path": "studiob44874823e8307de65e6.png",
+          "type": "Image"
+        },
+        {
+          "name": "studiob51fa92388daf14ade78.png",
+          "path": "studiob51fa92388daf14ade78.png",
+          "type": "Image"
+        },
+        {
+          "name": "studioe3d99e7fc4f79537616f.png",
+          "path": "studioe3d99e7fc4f79537616f.png",
+          "type": "Image"
+        },
+        {
+          "name": "studiofc7e6c65bb2171e69515.png",
+          "path": "studiofc7e6c65bb2171e69515.png",
+          "type": "Image"
+        },
+        {
+          "name": "TMDB_Studio_Executive_(Light_M7702742770013085.json",
+          "path": "TMDB_Studio_Executive_(Light_M7702742770013085.json",
+          "type": "CustomTheme"
+        }
+      ]
+    }
+  ],
+  "settings": {
+    "useStylableVisualContainerHeader": true,
+    "exportDataMode": "AllowSummarized",
+    "defaultDrillFilterOtherVisuals": true,
+    "allowChangeFilterTypes": true,
+    "useEnhancedTooltips": true,
+    "useDefaultAggregateDisplayName": true,
+    "queryLimitOption": "None",
+    "customMemoryLimit": "1048576",
+    "customTimeoutLimit": "225"
+  },
+  "linguisticSchemaSyncVersion": 2
+}

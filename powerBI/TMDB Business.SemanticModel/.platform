@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "SemanticModel",
+    "displayName": "TMDB Business"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "26d41324-45d8-4c1a-8ae1-e561cf1bad65"
+  }
+}

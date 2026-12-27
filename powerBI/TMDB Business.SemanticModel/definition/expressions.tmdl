@@ -1,0 +1,14 @@
+expression pPgServer = "localhost:5432" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+	lineageTag: 4714a2ad-3cdb-442a-af0f-7fae985b2748
+
+	annotation PBI_NavigationStepName = Navigation
+
+	annotation PBI_ResultType = Text
+
+expression pPgDatabase = "tmdb_warehouse" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]
+	lineageTag: e7da2f65-8ade-40a5-a6eb-8318c7e7bda9
+
+	annotation PBI_NavigationStepName = Navigation
+
+	annotation PBI_ResultType = Text
+

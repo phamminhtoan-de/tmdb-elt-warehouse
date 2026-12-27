@@ -1,0 +1,23 @@
+createOrReplace
+
+	ref table dim_movie
+		partition dim_movie = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT m.movie_key, m.movie_id, m.title, m.original_title, " & "COALESCE(NULLIF(UPPER(TRIM(m.original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(m.status), ''), 'Unknown') AS status, " & "m.is_adult, m.release_date, m.updated_at, COALESCE((to_jsonb(m)->>'is_active')::boolean, TRUE) AS is_active " & "FROM gold_core.dim_movie m",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"movie_id", Int64.Type}, {"title", type text}, {"original_title", type text}, {"original_language", type text}, {"status", type text}, {"is_adult", type logical}, {"release_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+					in
+						Typed
+
+	ref table dim_tv
+		partition dim_tv = m
+			mode: import
+			source =
+					let
+						Sql = "SELECT t.tv_key, t.tv_id, t.name, " & "COALESCE(NULLIF(UPPER(TRIM(t.original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(t.status), ''), 'Unknown') AS status, " & "COALESCE(NULLIF(TRIM(t.tv_type), ''), 'Unknown') AS tv_type, " & "t.in_production, t.first_air_date, t.updated_at, COALESCE((to_jsonb(t)->>'is_active')::boolean, TRUE) AS is_active " & "FROM gold_core.dim_tv t",
+						Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+						Typed = Table.TransformColumnTypes(Source, {{"tv_key", type text}, {"tv_id", Int64.Type}, {"name", type text}, {"original_language", type text}, {"status", type text}, {"tv_type", type text}, {"in_production", type logical}, {"first_air_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+					in
+						Typed

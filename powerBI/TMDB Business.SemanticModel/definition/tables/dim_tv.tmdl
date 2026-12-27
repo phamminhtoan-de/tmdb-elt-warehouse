@@ -1,0 +1,113 @@
+table dim_tv
+	lineageTag: 1dd85257-4db8-480e-a43e-457007fa765b
+
+	column tv_key
+		dataType: string
+		isHidden
+		lineageTag: cb8d3e45-4cb4-44f4-97ec-354f7c7047c8
+		summarizeBy: none
+		sourceColumn: tv_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column tv_id
+		dataType: int64
+		formatString: 0
+		lineageTag: 5c0abd3b-8d28-4cdd-9e68-18797ea50cb6
+		summarizeBy: none
+		sourceColumn: tv_id
+
+		annotation SummarizationSetBy = User
+
+	column name
+		dataType: string
+		lineageTag: 3fa0c204-97fb-4e49-bafe-117ad31c8d77
+		summarizeBy: none
+		sourceColumn: name
+
+		annotation SummarizationSetBy = Automatic
+
+	column original_language
+		dataType: string
+		lineageTag: fc48a375-60de-4fd2-abbe-a7b6d6f70e6e
+		summarizeBy: none
+		sourceColumn: original_language
+
+		annotation SummarizationSetBy = Automatic
+
+	column status
+		dataType: string
+		lineageTag: 01b56161-f48e-49b5-8746-7b5f8a500525
+		summarizeBy: none
+		sourceColumn: status
+
+		annotation SummarizationSetBy = Automatic
+
+	column tv_type
+		dataType: string
+		lineageTag: cc4c6a73-b935-40b3-9d19-cd3bb31fb2a4
+		summarizeBy: none
+		sourceColumn: tv_type
+
+		annotation SummarizationSetBy = Automatic
+
+	column in_production
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: f635c60b-e739-47d5-9946-1e0552668820
+		summarizeBy: none
+		sourceColumn: in_production
+
+		annotation SummarizationSetBy = Automatic
+
+	column first_air_date
+		dataType: dateTime
+		formatString: yyyy-mm-dd
+		lineageTag: de1da8bd-75df-41e0-87c3-3d5028906545
+		summarizeBy: none
+		sourceColumn: first_air_date
+
+		variation Variation
+			isDefault
+			relationship: 11b74167-3efc-4f3d-8201-fc4884df5d02
+			defaultHierarchy: LocalDateTable_73c896ca-0d11-4ab3-907a-dddd3d4f1b02.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column updated_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: f38bc47f-52ab-4c71-9c2b-db9c91eafa6e
+		summarizeBy: none
+		sourceColumn: updated_at
+
+		variation Variation
+			isDefault
+			relationship: 74501022-cfae-4168-8e86-d2b877149d45
+			defaultHierarchy: LocalDateTable_bbffb7d9-189a-44a1-be80-5bbf462bba6c.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_active
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: f9c16479-99a8-45ca-9463-01154d6bebcc
+		summarizeBy: none
+		sourceColumn: is_active
+
+		annotation SummarizationSetBy = Automatic
+
+	partition dim_tv = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT t.tv_key, t.tv_id, t.name, " & "COALESCE(NULLIF(UPPER(TRIM(t.original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(t.status), ''), 'Unknown') AS status, " & "COALESCE(NULLIF(TRIM(t.tv_type), ''), 'Unknown') AS tv_type, " & "t.in_production, t.first_air_date, t.updated_at, COALESCE((to_jsonb(t)->>'is_active')::boolean, TRUE) AS is_active " & "FROM gold_core.dim_tv t",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"tv_key", type text}, {"tv_id", Int64.Type}, {"name", type text}, {"original_language", type text}, {"status", type text}, {"tv_type", type text}, {"in_production", type logical}, {"first_air_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

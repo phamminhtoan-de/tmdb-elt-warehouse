@@ -16,3 +16,6 @@ tests/
 !/tests/test_data_quality.py
 !/tests/test_extract.py
 !/tests/test_logger.py
+**/.pbi/localSettings.json
+**/.pbi/cache.abf
+powerBI/*.pbix

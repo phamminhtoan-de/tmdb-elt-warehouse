@@ -1,0 +1,167 @@
+table metadata_transform_log
+	lineageTag: 0ab6e96d-54fd-49dd-8e89-08f350169cdf
+
+	column transform_id
+		dataType: int64
+		formatString: 0
+		lineageTag: ba1fd05c-0722-40e3-8b4e-3b817d7fad79
+		summarizeBy: none
+		sourceColumn: transform_id
+
+		annotation SummarizationSetBy = User
+
+	column batch_id
+		dataType: string
+		lineageTag: c4518a3c-5cda-4bea-ad6b-8c5358135200
+		summarizeBy: none
+		sourceColumn: batch_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column model_name
+		dataType: string
+		lineageTag: b052b25b-6b0d-437f-b0b1-1dbeea4ee56a
+		summarizeBy: none
+		sourceColumn: model_name
+
+		annotation SummarizationSetBy = Automatic
+
+	column source_layer
+		dataType: string
+		lineageTag: 57094648-fa50-4c14-a0d6-22abad8a72f4
+		summarizeBy: none
+		sourceColumn: source_layer
+
+		annotation SummarizationSetBy = Automatic
+
+	column target_layer
+		dataType: string
+		lineageTag: a4b6d827-d9b6-45cd-8498-6b3d93af74de
+		summarizeBy: none
+		sourceColumn: target_layer
+
+		annotation SummarizationSetBy = Automatic
+
+	column source_loaded_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: a2e9ce9f-235e-4ce3-a55d-e71101b1ab6f
+		summarizeBy: none
+		sourceColumn: source_loaded_at
+
+		variation Variation
+			isDefault
+			relationship: bb9bef36-4ff5-49ae-991e-4360dc5bccee
+			defaultHierarchy: LocalDateTable_1d0549af-7e9d-43f8-b4e2-293d99886388.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column last_invocation_id
+		dataType: string
+		lineageTag: 95f07b0b-7e16-43c0-a09a-2e1f45933fbe
+		summarizeBy: none
+		sourceColumn: last_invocation_id
+
+		annotation SummarizationSetBy = Automatic
+
+	column input_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: a447159e-c695-456b-ac7c-f18cfcb75ee7
+		summarizeBy: sum
+		sourceColumn: input_records
+
+		annotation SummarizationSetBy = User
+
+	column output_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: a1874906-efe2-4e43-9db0-434da4285df3
+		summarizeBy: sum
+		sourceColumn: output_records
+
+		annotation SummarizationSetBy = User
+
+	column inserted_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: 9c29f5ac-afe0-4c80-a6ac-87f698b47d96
+		summarizeBy: sum
+		sourceColumn: inserted_records
+
+		annotation SummarizationSetBy = User
+
+	column updated_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: 7e331af9-6660-4568-9ef0-f47f9a216f05
+		summarizeBy: sum
+		sourceColumn: updated_records
+
+		annotation SummarizationSetBy = User
+
+	column rejected_records
+		dataType: int64
+		formatString: #,0
+		lineageTag: a9933b27-86c6-4138-a46d-c32348680b6f
+		summarizeBy: sum
+		sourceColumn: rejected_records
+
+		annotation SummarizationSetBy = User
+
+	column status
+		dataType: string
+		lineageTag: 1e543913-d0b6-4ec0-82e6-cd828b87602c
+		summarizeBy: none
+		sourceColumn: status
+
+		annotation SummarizationSetBy = Automatic
+
+	column started_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: ab0258e8-d968-4a03-8d1e-9a36c8b38fd7
+		summarizeBy: none
+		sourceColumn: started_at
+
+		variation Variation
+			isDefault
+			relationship: 23677b63-94e8-4117-af71-e9b2f399492d
+			defaultHierarchy: LocalDateTable_48573f62-862e-4d60-8728-44fa3cee1217.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column finished_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: fd230f48-dfb8-4f6e-b276-47e32b84a704
+		summarizeBy: none
+		sourceColumn: finished_at
+
+		variation Variation
+			isDefault
+			relationship: d7a88d64-7389-4904-abd3-b8f750e15a90
+			defaultHierarchy: LocalDateTable_128ecca9-0ede-41e4-9fee-0eb054ef8790.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column error_message
+		dataType: string
+		lineageTag: ec39c8fb-67ae-44c2-868d-c57842ef8d1e
+		summarizeBy: none
+		sourceColumn: error_message
+
+		annotation SummarizationSetBy = Automatic
+
+	partition metadata_transform_log = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT transform_id, batch_id, model_name, source_layer, target_layer, " & "source_loaded_at, last_invocation_id::text AS last_invocation_id, " & "input_records, output_records, inserted_records, updated_records, rejected_records, " & "status, started_at, finished_at, error_message FROM metadata.transform_log",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"transform_id", Int64.Type}, {"batch_id", type text}, {"model_name", type text}, {"source_layer", type text}, {"target_layer", type text}, {"source_loaded_at", type datetimezone}, {"last_invocation_id", type text}, {"input_records", Int64.Type}, {"output_records", Int64.Type}, {"inserted_records", Int64.Type}, {"updated_records", Int64.Type}, {"rejected_records", Int64.Type}, {"status", type text}, {"started_at", type datetimezone}, {"finished_at", type datetimezone}, {"error_message", type text}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+

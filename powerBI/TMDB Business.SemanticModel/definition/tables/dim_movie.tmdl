@@ -1,0 +1,113 @@
+table dim_movie
+	lineageTag: 832cb4bf-04e9-4806-97b1-d0992e7550f9
+
+	column movie_key
+		dataType: string
+		isHidden
+		lineageTag: 44efe529-6ece-48b6-8723-c57399862a6f
+		summarizeBy: none
+		sourceColumn: movie_key
+
+		annotation SummarizationSetBy = Automatic
+
+	column movie_id
+		dataType: int64
+		formatString: 0
+		lineageTag: 51daa373-3269-40f6-aea6-08b6ca3ca6a3
+		summarizeBy: none
+		sourceColumn: movie_id
+
+		annotation SummarizationSetBy = User
+
+	column title
+		dataType: string
+		lineageTag: e0d87a99-b6ce-482c-896c-42575aa69960
+		summarizeBy: none
+		sourceColumn: title
+
+		annotation SummarizationSetBy = Automatic
+
+	column original_title
+		dataType: string
+		lineageTag: 0038b10b-2354-4cb7-bb0b-fedbc08feb76
+		summarizeBy: none
+		sourceColumn: original_title
+
+		annotation SummarizationSetBy = Automatic
+
+	column original_language
+		dataType: string
+		lineageTag: a39cd81f-7e3f-405e-8f3f-4b71f6ad3e08
+		summarizeBy: none
+		sourceColumn: original_language
+
+		annotation SummarizationSetBy = Automatic
+
+	column status
+		dataType: string
+		lineageTag: 49cacc78-dc11-4c61-ae08-bb68f354afe2
+		summarizeBy: none
+		sourceColumn: status
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_adult
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 36ae2cc8-857c-401f-a0b5-c293416d5719
+		summarizeBy: none
+		sourceColumn: is_adult
+
+		annotation SummarizationSetBy = Automatic
+
+	column release_date
+		dataType: dateTime
+		formatString: yyyy-mm-dd
+		lineageTag: 5a1c285d-3bc9-4945-b9b8-d5695a06bbe8
+		summarizeBy: none
+		sourceColumn: release_date
+
+		variation Variation
+			isDefault
+			relationship: e32036df-4f21-4b45-bd0a-f5bec0963760
+			defaultHierarchy: LocalDateTable_2e9434bf-5f0a-4093-98ee-d70e9c64da94.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column updated_at
+		dataType: dateTime
+		formatString: yyyy-mm-dd hh:nn:ss
+		lineageTag: 30e01094-19f0-4591-a227-194587e1a1c8
+		summarizeBy: none
+		sourceColumn: updated_at
+
+		variation Variation
+			isDefault
+			relationship: 05c5a719-1345-4a49-bf17-081e84d13bd8
+			defaultHierarchy: LocalDateTable_e839d7e6-7edc-4f27-a712-0b6623b29af3.'Date Hierarchy'
+
+		annotation SummarizationSetBy = Automatic
+
+	column is_active
+		dataType: boolean
+		formatString: """TRUE"";""TRUE"";""FALSE"""
+		lineageTag: 97603657-82f8-4f92-b5ee-332e057dc967
+		summarizeBy: none
+		sourceColumn: is_active
+
+		annotation SummarizationSetBy = Automatic
+
+	partition dim_movie = m
+		mode: import
+		source =
+				let
+					Sql = "SELECT m.movie_key, m.movie_id, m.title, m.original_title, " & "COALESCE(NULLIF(UPPER(TRIM(m.original_language)), ''), 'UNKNOWN') AS original_language, " & "COALESCE(NULLIF(TRIM(m.status), ''), 'Unknown') AS status, " & "m.is_adult, m.release_date, m.updated_at, COALESCE((to_jsonb(m)->>'is_active')::boolean, TRUE) AS is_active " & "FROM gold_core.dim_movie m",
+					Source = PostgreSQL.Database(pPgServer, pPgDatabase, [Query = Sql]),
+					Typed = Table.TransformColumnTypes(Source, {{"movie_key", type text}, {"movie_id", Int64.Type}, {"title", type text}, {"original_title", type text}, {"original_language", type text}, {"status", type text}, {"is_adult", type logical}, {"release_date", type date}, {"updated_at", type datetimezone}, {"is_active", type logical}})
+				in
+					Typed
+
+	annotation PBI_ResultType = Table
+
